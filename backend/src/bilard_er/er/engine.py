@@ -1,0 +1,428 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from bilard_er.config import THRESHOLDS
+from bilard_er.db.repository import Repository, ordered_pair, utc_now
+from bilard_er.er.clustering import PositiveEdge, constrained_graph_clustering
+from bilard_er.er.constraints import check_pair_constraints, mine_auto_cannot_links
+from bilard_er.er.scorer import HybridEntityScorer
+from bilard_er.er.survivorship import upsert_golden_cluster
+from bilard_er.features.builder import rebuild_account_features
+from bilard_er.features.tournament_matcher import match_cross_platform_tournaments
+
+
+class EntityResolutionEngine:
+    """
+    Unified Entity Resolution engine supporting BOTH:
+      1. Batch resolution (`resolve_all_batch`): full blocking, constraint mining, scoring,
+         constrained graph clustering, Golden Record build, and review queue population.
+      2. Real-time live incremental resolution (`resolve_account_live`): O(1) blocking lookup
+         triggered immediately as new records stream in from CueScore / PZBil APIs!
+      3. Human-in-the-loop feedback (`apply_human_decision`): immediate merge/split + Active Learning label.
+    """
+
+    def __init__(self, conn: sqlite3.Connection, model_dir: Path | None = None):
+        self.conn = conn
+        self.repo = Repository(conn)
+        self.model_dir = model_dir
+
+    # ------------------------------------------------------------------
+    # 1. Batch Entity Resolution (initial build & periodic full refresh)
+    # ------------------------------------------------------------------
+    def resolve_all_batch(self, rebuild_features: bool = True) -> dict[str, Any]:
+        t_links = match_cross_platform_tournaments(self.conn)
+        feat_stats = rebuild_account_features(self.conn, only_dirty=not rebuild_features) if rebuild_features else {"accounts_updated": 0}
+        cl_mined = mine_auto_cannot_links(self.conn)
+
+        # Load all source accounts
+        accounts_map = {
+            r["account_uid"]: dict(r)
+            for r in self.conn.execute("SELECT * FROM source_accounts").fetchall()
+        }
+        all_uids = list(accounts_map.keys())
+        if not all_uids:
+            return {"status": "empty"}
+
+        # Load all persisted constraints
+        cannot_link_pairs: dict[tuple[str, str], str] = {}
+        must_link_edges: list[PositiveEdge] = []
+        for r in self.conn.execute(
+            "SELECT account_uid_a, account_uid_b, constraint_type, reason, source FROM pairwise_constraints"
+        ).fetchall():
+            pair = (r["account_uid_a"], r["account_uid_b"])
+            if r["constraint_type"] == "CANNOT_LINK":
+                cannot_link_pairs[pair] = r["reason"]
+            elif r["constraint_type"] == "MUST_LINK":
+                must_link_edges.append(PositiveEdge(pair[0], pair[1], 1.0, "human_approved"))
+
+        # Retrieve candidate pairs from multi-pass blocking index
+        cand_rows = self.conn.execute(
+            """
+            WITH valid_blocks AS (
+                SELECT block_type, block_key
+                FROM blocking_index
+                GROUP BY block_type, block_key
+                HAVING COUNT(*) BETWEEN 2 AND 350
+            )
+            SELECT DISTINCT b1.account_uid AS a, b2.account_uid AS b
+            FROM blocking_index b1
+            JOIN valid_blocks vb
+              ON b1.block_type = vb.block_type AND b1.block_key = vb.block_key
+            JOIN blocking_index b2
+              ON b1.block_type = b2.block_type
+             AND b1.block_key = b2.block_key
+             AND b1.account_uid < b2.account_uid
+            """
+        ).fetchall()
+
+        scorer = HybridEntityScorer(self.conn, model_dir=self.model_dir)
+        positive_edges: list[PositiveEdge] = list(must_link_edges)
+        review_candidates = 0
+        auto_edges = 0
+        blocked_by_constraint = 0
+        now = utc_now()
+
+        # Clear stale pending items (keep already decided human reviews!)
+        self.conn.execute("DELETE FROM review_queue WHERE status='pending'")
+
+        for cr in cand_rows:
+            uid_a, uid_b = cr["a"], cr["b"]
+            acc_a = accounts_map.get(uid_a)
+            acc_b = accounts_map.get(uid_b)
+            if not acc_a or not acc_b:
+                continue
+
+            # Hard constraint check first
+            violation = check_pair_constraints(self.conn, acc_a, acc_b)
+            if violation:
+                if violation.constraint_type == "CANNOT_LINK":
+                    cannot_link_pairs[(uid_a, uid_b)] = violation.reason
+                    blocked_by_constraint += 1
+                    continue
+                elif violation.constraint_type == "MUST_LINK":
+                    positive_edges.append(PositiveEdge(uid_a, uid_b, 1.0, "human_approved"))
+                    continue
+
+            res = scorer.score_pair(acc_a, acc_b)
+            if res.match_prob >= THRESHOLDS.auto_merge_prob:
+                method = "tournament_bridge" if res.features.get("linked_tourn_hits", 0) > 0 else "auto_ml"
+                positive_edges.append(PositiveEdge(uid_a, uid_b, res.match_prob, method))
+                auto_edges += 1
+            elif res.match_prob >= THRESHOLDS.review_queue_prob:
+                self._enqueue_review(uid_a, uid_b, res, now)
+                review_candidates += 1
+
+        # Constrained Graph Clustering (conflict-safe!)
+        clus = constrained_graph_clustering(all_uids, positive_edges, cannot_link_pairs)
+
+        # Rebuild Gold tables cleanly inside transaction
+        self.conn.execute("DELETE FROM identity_links")
+        self.conn.execute("DELETE FROM golden_players")
+
+        # Map confidence per account from best incident edge
+        best_conf: dict[str, tuple[float, str]] = {}
+        for e in positive_edges:
+            for u in (e.uid_a, e.uid_b):
+                prev = best_conf.get(u)
+                if prev is None or e.weight > prev[0]:
+                    best_conf[u] = (e.weight, e.method)
+
+        for cluster in clus.clusters:
+            upsert_golden_cluster(self.conn, cluster, confidence_map=best_conf)
+
+        self.repo.log_audit(
+            "batch_resolve",
+            "",
+            {
+                "accounts": len(all_uids),
+                "candidate_pairs": len(cand_rows),
+                "auto_edges": auto_edges,
+                "golden_players": len(clus.clusters),
+                "blocked_transitive_merges": len(clus.blocked_merges),
+                "review_queued": review_candidates,
+            },
+        )
+        self.conn.commit()
+        return {
+            "tournament_links": t_links,
+            "features": feat_stats,
+            "cannot_links_mined": cl_mined,
+            "candidate_pairs_scored": len(cand_rows),
+            "blocked_by_hard_constraint": blocked_by_constraint,
+            "auto_merge_edges": auto_edges,
+            "blocked_transitive_merges": len(clus.blocked_merges),
+            "review_queue_added": review_candidates,
+            "golden_players": len(clus.clusters),
+            "merged_multi_account_clusters": sum(1 for c in clus.clusters if len(c) > 1),
+        }
+
+    # ------------------------------------------------------------------
+    # 2. Real-Time Incremental Resolution (as new records arrive from API)
+    # ------------------------------------------------------------------
+    def resolve_account_live(self, account_uid: str) -> dict[str, Any]:
+        """
+        Incrementally resolve a newly ingested or updated source account in real time:
+          - O(1) candidate lookup via `blocking_index`
+          - Hard CANNOT_LINK check against every member of candidate golden clusters
+          - Auto-attach / safe cluster merge if P >= auto_merge_prob
+          - Enqueue to `review_queue` if P in [review_queue_prob, auto_merge_prob)
+          - Otherwise create/keep standalone Golden Player
+        """
+        acc_row = self.conn.execute("SELECT * FROM source_accounts WHERE account_uid=?", (account_uid,)).fetchone()
+        if not acc_row:
+            return {"status": "not_found", "account_uid": account_uid}
+        acc = dict(acc_row)
+
+        cand_uids = self.repo.get_candidates_for_account(account_uid, max_candidates=60)
+        scorer = HybridEntityScorer(self.conn, model_dir=self.model_dir)
+        now = utc_now()
+
+        best_auto_matches: list[tuple[str, float, str]] = []  # (cand_uid, prob, method)
+        queued = 0
+
+        for cuid in cand_uids:
+            crow = self.conn.execute("SELECT * FROM source_accounts WHERE account_uid=?", (cuid,)).fetchone()
+            if not crow:
+                continue
+            cand = dict(crow)
+
+            violation = check_pair_constraints(self.conn, acc, cand)
+            if violation:
+                if violation.constraint_type == "CANNOT_LINK":
+                    self.repo.add_constraint(account_uid, cuid, "CANNOT_LINK", violation.reason, violation.source)
+                    continue
+                elif violation.constraint_type == "MUST_LINK":
+                    best_auto_matches.append((cuid, 1.0, "human_approved"))
+                    continue
+
+            res = scorer.score_pair(acc, cand)
+            if res.match_prob >= THRESHOLDS.auto_merge_prob:
+                method = "tournament_bridge" if res.features.get("linked_tourn_hits", 0) > 0 else "auto_ml"
+                best_auto_matches.append((cuid, res.match_prob, method))
+            elif res.match_prob >= THRESHOLDS.review_queue_prob:
+                self._enqueue_review(account_uid, cuid, res, now)
+                queued += 1
+
+        # Current golden_id of account (if already linked)
+        cur_link = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (account_uid,)).fetchone()
+        cur_gid = cur_link["golden_id"] if cur_link else None
+
+        if not best_auto_matches:
+            if not cur_gid:
+                gid = upsert_golden_cluster(self.conn, {account_uid})
+                self.repo.log_audit("live_create_golden", gid, {"account_uid": account_uid, "queued": queued})
+            else:
+                gid = cur_gid
+                members = self._get_cluster_members(gid)
+                upsert_golden_cluster(self.conn, members, golden_id=gid)
+            self.conn.commit()
+            return {"action": "standalone", "golden_id": gid, "review_queued": queued}
+
+        # Sort by highest confidence and pick best compatible existing golden cluster
+        best_auto_matches.sort(key=lambda x: x[1], reverse=True)
+        for cuid, prob, method in best_auto_matches:
+            t_link = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (cuid,)).fetchone()
+            if not t_link:
+                continue
+            target_gid = t_link["golden_id"]
+            if target_gid == cur_gid:
+                members = self._get_cluster_members(target_gid)
+                upsert_golden_cluster(self.conn, members, golden_id=target_gid)
+                self.conn.commit()
+                return {"action": "refreshed", "golden_id": target_gid, "review_queued": queued}
+
+            # Verify no CANNOT_LINK against ANY member of target cluster (and current cluster if merging!)
+            my_members = self._get_cluster_members(cur_gid) if cur_gid else {account_uid}
+            target_members = self._get_cluster_members(target_gid)
+            if self._clusters_have_conflict(my_members, target_members):
+                continue
+
+            merged_members = my_members | target_members
+            upsert_golden_cluster(
+                self.conn,
+                merged_members,
+                golden_id=target_gid,
+                confidence_map={account_uid: (prob, method)},
+            )
+            if cur_gid and cur_gid != target_gid:
+                self.conn.execute("DELETE FROM golden_players WHERE golden_id=?", (cur_gid,))
+            self.repo.log_audit(
+                "live_merge",
+                target_gid,
+                {"account_uid": account_uid, "matched_with": cuid, "prob": prob, "method": method},
+            )
+            self.conn.commit()
+            return {"action": "merged", "golden_id": target_gid, "matched_with": cuid, "prob": prob, "review_queued": queued}
+
+        # All auto candidates conflicted at cluster level -> stay standalone
+        gid = cur_gid or upsert_golden_cluster(self.conn, {account_uid})
+        self.conn.commit()
+        return {"action": "standalone_after_conflict", "golden_id": gid, "review_queued": queued}
+
+    # ------------------------------------------------------------------
+    # 3. Human-in-the-Loop Decision + Active Learning Label
+    # ------------------------------------------------------------------
+    def apply_human_decision(
+        self,
+        review_id: int,
+        decision: str,  # 'approved_merge' | 'rejected_split' | 'skipped'
+        reviewer: str = "web_user",
+    ) -> dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Review item {review_id} not found")
+
+        uid_a, uid_b = ordered_pair(row["account_uid_a"], row["account_uid_b"])
+        now = utc_now()
+
+        self.conn.execute(
+            "UPDATE review_queue SET status=?, decided_by=?, decided_at=? WHERE id=?",
+            (decision, reviewer, now, review_id),
+        )
+
+        if decision == "approved_merge":
+            # Persist human MUST_LINK + positive Active Learning training label
+            self.conn.execute(
+                "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='CANNOT_LINK'",
+                (uid_a, uid_b),
+            )
+            self.repo.add_constraint(uid_a, uid_b, "MUST_LINK", f"Zatwierdzone ręcznie ({reviewer})", "human")
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO ml_training_labels(account_uid_a, account_uid_b, label, source, features_json, created_at)
+                VALUES (?, ?, 1, 'human', ?, ?)
+                """,
+                (uid_a, uid_b, row["features_json"], now),
+            )
+            # Merge their two golden clusters immediately!
+            gid = self._merge_two_accounts_now(uid_a, uid_b, method="human_approved")
+            self.repo.log_audit("human_merge", gid, {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer})
+            self.conn.commit()
+            return {"status": "merged", "golden_id": gid, "uid_a": uid_a, "uid_b": uid_b}
+
+        elif decision == "rejected_split":
+            # Persist human CANNOT_LINK + negative Active Learning training label
+            self.conn.execute(
+                "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='MUST_LINK'",
+                (uid_a, uid_b),
+            )
+            self.repo.add_constraint(uid_a, uid_b, "CANNOT_LINK", f"Odrzucone ręcznie jako różne osoby ({reviewer})", "human")
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO ml_training_labels(account_uid_a, account_uid_b, label, source, features_json, created_at)
+                VALUES (?, ?, 0, 'human', ?, ?)
+                """,
+                (uid_a, uid_b, row["features_json"], now),
+            )
+            # If they happened to be in the same golden cluster, split them cleanly!
+            self._split_if_same_cluster(uid_a, uid_b)
+            self.repo.log_audit("human_reject", "", {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer})
+            self.conn.commit()
+            return {"status": "rejected_and_blocked", "uid_a": uid_a, "uid_b": uid_b}
+
+        self.conn.commit()
+        return {"status": "skipped", "review_id": review_id}
+
+    def manual_split_account(self, account_uid: str, reviewer: str = "web_user") -> dict[str, Any]:
+        """Detach a wrongly merged account from its golden cluster and add CANNOT_LINK to remaining members."""
+        link = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (account_uid,)).fetchone()
+        if not link:
+            raise ValueError(f"Account {account_uid} not linked")
+        old_gid = link["golden_id"]
+        members = self._get_cluster_members(old_gid)
+        if len(members) <= 1:
+            return {"status": "already_singleton", "golden_id": old_gid}
+
+        remaining = members - {account_uid}
+        for other in remaining:
+            self.repo.add_constraint(account_uid, other, "CANNOT_LINK", f"Ręczne rozdzielenie ({reviewer})", "human")
+
+        upsert_golden_cluster(self.conn, remaining, golden_id=old_gid)
+        new_gid = upsert_golden_cluster(self.conn, {account_uid})
+        self.repo.log_audit("manual_split", new_gid, {"detached": account_uid, "from_golden_id": old_gid})
+        self.conn.commit()
+        return {"status": "split", "old_golden_id": old_gid, "new_golden_id": new_gid}
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def _enqueue_review(self, uid_a: str, uid_b: str, res: Any, now: str) -> None:
+        a, b = ordered_pair(uid_a, uid_b)
+        existing = self.conn.execute(
+            "SELECT status FROM review_queue WHERE account_uid_a=? AND account_uid_b=?", (a, b)
+        ).fetchone()
+        if existing and existing["status"] != "pending":
+            return
+        self.conn.execute(
+            """
+            INSERT INTO review_queue (
+                account_uid_a, account_uid_b, match_prob, bayes_log_odds,
+                features_json, explanation_json, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+            ON CONFLICT(account_uid_a, account_uid_b) DO UPDATE SET
+                match_prob=excluded.match_prob,
+                bayes_log_odds=excluded.bayes_log_odds,
+                features_json=excluded.features_json,
+                explanation_json=excluded.explanation_json
+            """,
+            (
+                a, b, res.match_prob, res.log_odds,
+                json.dumps(res.features, ensure_ascii=False),
+                json.dumps(res.explanation, ensure_ascii=False),
+                now,
+            ),
+        )
+
+    def _get_cluster_members(self, golden_id: str) -> set[str]:
+        rows = self.conn.execute(
+            "SELECT account_uid FROM identity_links WHERE golden_id=?", (golden_id,)
+        ).fetchall()
+        return {r["account_uid"] for r in rows}
+
+    def _clusters_have_conflict(self, set_a: set[str], set_b: set[str]) -> bool:
+        for u in set_a:
+            for v in set_b:
+                if u == v:
+                    continue
+                a, b = ordered_pair(u, v)
+                row = self.conn.execute(
+                    "SELECT 1 FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='CANNOT_LINK'",
+                    (a, b),
+                ).fetchone()
+                if row:
+                    return True
+        return False
+
+    def _merge_two_accounts_now(self, uid_a: str, uid_b: str, method: str) -> str:
+        la = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_a,)).fetchone()
+        lb = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_b,)).fetchone()
+        gid_a = la["golden_id"] if la else None
+        gid_b = lb["golden_id"] if lb else None
+        members_a = self._get_cluster_members(gid_a) if gid_a else {uid_a}
+        members_b = self._get_cluster_members(gid_b) if gid_b else {uid_b}
+        merged = members_a | members_b
+        target_gid = gid_a or gid_b
+        gid = upsert_golden_cluster(
+            self.conn,
+            merged,
+            golden_id=target_gid,
+            confidence_map={uid_a: (1.0, method), uid_b: (1.0, method)},
+        )
+        if gid_b and gid_b != gid:
+            self.conn.execute("DELETE FROM golden_players WHERE golden_id=?", (gid_b,))
+        return gid
+
+    def _split_if_same_cluster(self, uid_a: str, uid_b: str) -> None:
+        la = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_a,)).fetchone()
+        lb = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_b,)).fetchone()
+        if la and lb and la["golden_id"] == lb["golden_id"]:
+            gid = la["golden_id"]
+            members = self._get_cluster_members(gid)
+            rem = members - {uid_b}
+            if rem:
+                upsert_golden_cluster(self.conn, rem, golden_id=gid)
+            upsert_golden_cluster(self.conn, {uid_b})

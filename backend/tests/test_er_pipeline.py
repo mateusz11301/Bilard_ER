@@ -1,0 +1,181 @@
+from pathlib import Path
+
+from bilard_er.db.repository import Repository
+from bilard_er.db.schema import get_connection, init_db
+from bilard_er.er.clustering import PositiveEdge, constrained_graph_clustering
+from bilard_er.er.engine import EntityResolutionEngine
+from bilard_er.normalization.geo import POLISH_CITIES
+
+
+def _setup_db(tmp_path: Path):
+    db_path = tmp_path / "test_bilard.db"
+    init_db(db_path)
+    conn = get_connection(db_path)
+    return conn, Repository(conn)
+
+
+def test_end_to_end_cyrillic_duplicates_homonyms_and_live(tmp_path: Path):
+    conn, repo = _setup_db(tmp_path)
+    try:
+        wro_lat, wro_lng = POLISH_CITIES["wroclaw"]
+        waw_lat, waw_lng = POLISH_CITIES["warszawa"]
+        gda_lat, gda_lng = POLISH_CITIES["gdansk"]
+        krk_lat, krk_lng = POLISH_CITIES["krakow"]
+
+        # --- Case 1: Cyrillic transliteration (Dzymitry Hryb PZBil <-> Dzmitry Hryb CueScore) ---
+        u_hryb_pz = repo.upsert_account(
+            source="pzbil", source_id="1738", full_name="Dzymitry Hryb",
+            badge="pzbil_official", primary_club="Spider Wrocław",
+            primary_city="wroclaw", primary_lat=wro_lat, primary_lng=wro_lng, birth_year=1991, license_no="1738/2019",
+        )
+        u_hryb_cs = repo.upsert_account(
+            source="cuescore", source_id="33857092", full_name="Dzmitry Hryb",
+            badge="claimed", country_code="POL", primary_city="wroclaw", primary_lat=wro_lat, primary_lng=wro_lng,
+        )
+
+        # --- Case 2: Accidental duplicate (claimed + unverified with shared opponents in Warszawa) ---
+        u_dup_claimed = repo.upsert_account(
+            source="cuescore", source_id="93513802", full_name="Paweł Kowalski",
+            badge="claimed", country_code="POL", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng,
+        )
+        u_dup_unver = repo.upsert_account(
+            source="cuescore", source_id="87748102", full_name="Pawel Kowalski",
+            badge="unverified", country_code="", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng,
+        )
+        # Opponents for social graph
+        opps = [
+            repo.upsert_account(source="cuescore", source_id=str(500 + i), full_name=f"Rywal {i} Testowy", badge="claimed")
+            for i in range(4)
+        ]
+        t1 = repo.upsert_tournament(source="cuescore", source_id="t1", name="147 Break Cup 1", norm_name="147 break cup 1", start_date="2026-05-01", city="warszawa", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        t2 = repo.upsert_tournament(source="cuescore", source_id="t2", name="147 Break Cup 2", norm_name="147 break cup 2", start_date="2026-05-15", city="warszawa", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        repo.upsert_participation(account_uid=u_dup_claimed, tournament_uid=t1, source="cuescore", event_date="2026-05-01", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        repo.upsert_participation(account_uid=u_dup_unver, tournament_uid=t2, source="cuescore", event_date="2026-05-15", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        for i, o in enumerate(opps):
+            repo.upsert_match(match_uid=f"m1_{i}", source="cuescore", tournament_uid=t1, match_date="2026-05-01", account_a_uid=u_dup_claimed, account_b_uid=o, score_a=5, score_b=2, winner_uid=u_dup_claimed)
+            repo.upsert_match(match_uid=f"m2_{i}", source="cuescore", tournament_uid=t2, match_date="2026-05-15", account_a_uid=u_dup_unver, account_b_uid=o, score_a=5, score_b=3, winner_uid=u_dup_unver)
+
+        # --- Case 3A: Homonyms playing in the EXACT SAME tournament -> CANNOT_LINK ---
+        u_hom1 = repo.upsert_account(source="cuescore", source_id="7001", full_name="Grzegorz Kowalski", badge="claimed", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+        u_hom2 = repo.upsert_account(source="cuescore", source_id="7002", full_name="Grzegorz Kowalski", badge="unverified", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+        repo.upsert_participation(account_uid=u_hom1, tournament_uid=t1, source="cuescore", event_date="2026-05-01", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        repo.upsert_participation(account_uid=u_hom2, tournament_uid=t1, source="cuescore", event_date="2026-05-01", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+
+        # --- Case 3B: Spatio-temporal CANNOT_LINK (same exact day in Gdańsk vs Kraków) ---
+        u_st1 = repo.upsert_account(source="cuescore", source_id="8001", full_name="Tomasz Nowak", badge="claimed", primary_city="gdansk", primary_lat=gda_lat, primary_lng=gda_lng)
+        u_st2 = repo.upsert_account(source="cuescore", source_id="8002", full_name="Tomasz Nowak", badge="claimed", primary_city="krakow", primary_lat=krk_lat, primary_lng=krk_lng)
+        t_gda = repo.upsert_tournament(source="cuescore", source_id="tgda", name="Gdansk Open", norm_name="gdansk open", start_date="2026-06-10", city="gdansk", norm_city="gdansk", lat=gda_lat, lng=gda_lng)
+        t_krk = repo.upsert_tournament(source="cuescore", source_id="tkrk", name="Krakow Open", norm_name="krakow open", start_date="2026-06-10", city="krakow", norm_city="krakow", lat=krk_lat, lng=krk_lng)
+        repo.upsert_participation(account_uid=u_st1, tournament_uid=t_gda, source="cuescore", event_date="2026-06-10", norm_city="gdansk", lat=gda_lat, lng=gda_lng)
+        repo.upsert_participation(account_uid=u_st2, tournament_uid=t_krk, source="cuescore", event_date="2026-06-10", norm_city="krakow", lat=krk_lat, lng=krk_lng)
+
+        conn.commit()
+
+        engine = EntityResolutionEngine(conn, model_dir=tmp_path / "models")
+        engine.resolve_all_batch(rebuild_features=True)
+
+        def gid_of(uid: str) -> str:
+            return conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid,)).fetchone()["golden_id"]
+
+        # Assert Case 1: Cyrillic Dzymitry Hryb == Dzmitry Hryb
+        assert gid_of(u_hryb_pz) == gid_of(u_hryb_cs), "Cyrillic transliteration pair should merge!"
+
+        # Assert Case 2: Claimed + Unverified duplicate with same city & opponents merged
+        assert gid_of(u_dup_claimed) == gid_of(u_dup_unver), "Duplicate claimed+unverified account should merge!"
+
+        # Assert Case 3A: Same-tournament homonyms NEVER merged
+        assert gid_of(u_hom1) != gid_of(u_hom2), "Same-tournament homonyms MUST NOT merge!"
+
+        # Assert Case 3B: Spatio-temporal distant same-day homonyms NEVER merged
+        assert gid_of(u_st1) != gid_of(u_st2), "Same-day distant-city homonyms MUST NOT merge!"
+
+        # --- Case 4: Real-time live streaming resolution of a newly arriving typo account ---
+        u_hryb_typo = repo.upsert_account(
+            source="cuescore", source_id="999999", full_name="Dmitry Hryb",
+            badge="unverified", primary_city="wroclaw", primary_lat=wro_lat, primary_lng=wro_lng,
+        )
+        conn.commit()
+        live_res = engine.resolve_account_live(u_hryb_typo)
+        assert live_res["action"] == "merged", f"Expected live merge, got {live_res}"
+        assert gid_of(u_hryb_typo) == gid_of(u_hryb_pz), "Live record should attach to existing Hryb Golden Player!"
+    finally:
+        conn.close()
+
+
+def test_constrained_clustering_blocks_transitive_bridge():
+    # A ~ B (0.99), B ~ C (0.97), but CANNOT_LINK(A, C) -> A and C must NEVER end up in the same cluster!
+    res = constrained_graph_clustering(
+        nodes=["A", "B", "C"],
+        positive_edges=[
+            PositiveEdge("A", "B", 0.99, "auto_ml"),
+            PositiveEdge("B", "C", 0.97, "auto_ml"),
+        ],
+        cannot_link_pairs={("A", "C"): "same_tournament"},
+    )
+    assert len(res.clusters) == 2
+    assert len(res.blocked_merges) == 1
+    assert {"A", "B"} in res.clusters
+    assert {"C"} in res.clusters
+
+
+def test_precision_guardrails_distinct_surnames_siblings_travel_and_placeholders(tmp_path: Path):
+    from bilard_er.connectors.cuescore import CueScoreConnector
+
+    conn, repo = _setup_db(tmp_path)
+    try:
+        waw_lat, waw_lng = POLISH_CITIES["warszawa"]
+        bia_lat, bia_lng = POLISH_CITIES["bialystok"]
+        lod_lat, lod_lng = POLISH_CITIES["lodz"]
+
+        # 1. Placeholder accounts ("Wolny Los1", "Wolny Los 11", "BYE") must be rejected at ingestion
+        cs = CueScoreConnector(repo)
+        assert cs._ingest_player_object({"playerId": 9001, "name": "Wolny Los1"}) is None
+        assert cs._ingest_player_object({"playerId": 9002, "name": "Wolny Los 11"}) is None
+        assert cs._ingest_player_object({"playerId": 9003, "name": "W.O."}) is None
+        assert cs._ingest_player_object({"playerId": 9004, "name": "Janusz Testowy"}) is not None
+
+        # 2. Distinct surnames in same city with shared opponents MUST NOT auto-merge
+        u_kow = repo.upsert_account(source="cuescore", source_id="101", full_name="Marcin Kowalewski", badge="claimed", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+        u_wal = repo.upsert_account(source="cuescore", source_id="102", full_name="Marcin Waliszewski", badge="unverified", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+        u_paw = repo.upsert_account(source="cuescore", source_id="103", full_name="Artur Pawłowski", badge="claimed", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+        u_pal = repo.upsert_account(source="cuescore", source_id="104", full_name="Artur Pałkowski", badge="unverified", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
+
+        opps = [repo.upsert_account(source="cuescore", source_id=str(800 + i), full_name=f"Przeciwnik {i} Klubowy", badge="claimed") for i in range(4)]
+        t_a = repo.upsert_tournament(source="cuescore", source_id="ta", name="Warsaw Cup A", norm_name="warsaw cup a", start_date="2026-09-01", city="warszawa", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        t_b = repo.upsert_tournament(source="cuescore", source_id="tb", name="Warsaw Cup B", norm_name="warsaw cup b", start_date="2026-09-10", city="warszawa", norm_city="warszawa", lat=waw_lat, lng=waw_lng)
+        for i, o in enumerate(opps):
+            repo.upsert_match(match_uid=f"mk_{i}", source="cuescore", tournament_uid=t_a, match_date="2026-09-01", account_a_uid=u_kow, account_b_uid=o, score_a=4, score_b=2, winner_uid=u_kow)
+            repo.upsert_match(match_uid=f"mw_{i}", source="cuescore", tournament_uid=t_b, match_date="2026-09-10", account_a_uid=u_wal, account_b_uid=o, score_a=4, score_b=1, winner_uid=u_wal)
+            repo.upsert_match(match_uid=f"mp1_{i}", source="cuescore", tournament_uid=t_a, match_date="2026-09-01", account_a_uid=u_paw, account_b_uid=o, score_a=4, score_b=3, winner_uid=u_paw)
+            repo.upsert_match(match_uid=f"mp2_{i}", source="cuescore", tournament_uid=t_b, match_date="2026-09-10", account_a_uid=u_pal, account_b_uid=o, score_a=4, score_b=3, winner_uid=u_pal)
+
+        # 3. Siblings in the same club (Maciej Czarnecki vs Marceli Czarnecki) MUST NOT auto-merge
+        u_sib1 = repo.upsert_account(source="pzbil", source_id="201", full_name="Maciej Czarnecki", badge="pzbil_official", primary_club="Frame Łódź", primary_city="lodz", primary_lat=lod_lat, primary_lng=lod_lng)
+        u_sib2 = repo.upsert_account(source="cuescore", source_id="202", full_name="Marceli Czarnecki", badge="claimed", primary_club="Frame Łódź", primary_city="lodz", primary_lat=lod_lat, primary_lng=lod_lng)
+
+        # 4. National championship travel (Białystok home club <-> Łódź MPA linked tournament) MUST auto-merge
+        u_nat_pz = repo.upsert_account(source="pzbil", source_id="301", full_name="Stanisław Antonowicz", badge="pzbil_official", primary_club="Zakątek Białystok", primary_city="bialystok", primary_lat=bia_lat, primary_lng=bia_lng)
+        u_nat_cs = repo.upsert_account(source="cuescore", source_id="302", full_name="Stanisław Antonowicz", badge="claimed", primary_city="lodz", primary_lat=lod_lat, primary_lng=lod_lng)
+        t_mpa_pz = repo.upsert_tournament(source="pzbil", source_id="mpa_pz", name="Mistrzostwa Polski Amatorów 2026", norm_name="mistrzostwa polski amatorow 2026", start_date="2026-10-15", city="lodz", norm_city="lodz", lat=lod_lat, lng=lod_lng)
+        t_mpa_cs = repo.upsert_tournament(source="cuescore", source_id="mpa_cs", name="MIRAI MPA 2026", norm_name="mirai mpa 2026", start_date="2026-10-15", city="lodz", norm_city="lodz", lat=lod_lat, lng=lod_lng)
+        repo.upsert_participation(account_uid=u_nat_pz, tournament_uid=t_mpa_pz, source="pzbil", event_date="2026-10-15", norm_city="bialystok", lat=bia_lat, lng=bia_lng)
+        repo.upsert_participation(account_uid=u_nat_cs, tournament_uid=t_mpa_cs, source="cuescore", event_date="2026-10-15", norm_city="lodz", lat=lod_lat, lng=lod_lng)
+        conn.execute(
+            "INSERT INTO tournament_links (pzbil_tournament_uid, cuescore_tournament_uid, similarity, date_diff_days, created_at) VALUES (?, ?, 0.99, 0, '2026-10-15T00:00:00Z')",
+            (t_mpa_pz, t_mpa_cs),
+        )
+        conn.commit()
+
+        engine = EntityResolutionEngine(conn, model_dir=tmp_path / "models")
+        engine.resolve_all_batch(rebuild_features=True)
+
+        def gid_of(uid: str) -> str:
+            return conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid,)).fetchone()["golden_id"]
+
+        assert gid_of(u_kow) != gid_of(u_wal), "Marcin Kowalewski and Marcin Waliszewski MUST NOT merge!"
+        assert gid_of(u_paw) != gid_of(u_pal), "Artur Pawłowski and Artur Pałkowski MUST NOT merge!"
+        assert gid_of(u_sib1) != gid_of(u_sib2), "Siblings Maciej and Marceli Czarnecki MUST NOT merge!"
+        assert gid_of(u_nat_pz) == gid_of(u_nat_cs), "National championship travel match with tournament bridge MUST auto-merge!"
+    finally:
+        conn.close()
+

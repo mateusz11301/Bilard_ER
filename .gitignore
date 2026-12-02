@@ -1,0 +1,27 @@
+# Python / środowiska wirtualne
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Pliki tymczasowe i IDE
+.tmp/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Dane lokalne, baza SQLite, modele i eksporty (generowane lokalnie)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/exports/
+data/models/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/

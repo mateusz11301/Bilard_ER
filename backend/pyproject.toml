@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bilard-er"
+version = "0.1.0"
+description = "Real-time & batch Entity Resolution engine merging Polish billiards players from CueScore and PZBil"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "beautifulsoup4>=4.12.0",
+    "lxml>=5.2.0",
+    "rapidfuzz>=3.9.0",
+    "splink>=4.0.0",
+    "duckdb>=1.1.0",
+    "pandas>=2.2.0",
+    "scikit-learn>=1.5.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+]
+
+[project.scripts]
+bilard-er = "bilard_er.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]

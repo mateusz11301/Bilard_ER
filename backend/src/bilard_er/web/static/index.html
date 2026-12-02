@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bilard ER – CueScore + PZBil</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --surface: #131c31;
+      --surface-2: #1a2640;
+      --border: #263554;
+      --text: #e8eefc;
+      --muted: #93a4c7;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --purple: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      background: linear-gradient(90deg, #0f1b33, #132544);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-block; padding: 2px 9px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.3px;
+    }
+    .pill-pzbil { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.4); }
+    .pill-cs-claimed { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
+    .pill-cs-unver { background: rgba(245, 158, 11, 0.2); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+    .pill-prob { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); font-size: 13px; padding: 4px 12px; }
+
+    .container { max-width: 1280px; margin: 0 auto; padding: 22px 24px 60px; }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px; margin-bottom: 22px;
+    }
+    .stat-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .stat-card .label { font-size: 12px; color: var(--muted); }
+    .stat-card .val { font-size: 24px; font-weight: 700; margin-top: 4px; color: var(--text); }
+
+    .tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+    .tab {
+      background: transparent; border: none; color: var(--muted); padding: 10px 18px;
+      font-size: 14px; font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent;
+    }
+    .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+    .btn {
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+      transition: 0.15s;
+    }
+    .btn:hover { filter: brightness(1.15); }
+    .btn-green { background: rgba(34, 197, 94, 0.2); border-color: var(--green); color: #86efac; }
+    .btn-red { background: rgba(239, 68, 68, 0.2); border-color: var(--red); color: #fca5a5; }
+    .btn-accent { background: rgba(56, 189, 248, 0.2); border-color: var(--accent); color: #7dd3fc; }
+
+    .review-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px; margin-bottom: 18px;
+    }
+    .review-header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px; flex-wrap: wrap; gap: 10px;
+    }
+    .pair-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 800px) { .pair-grid { grid-template-columns: 1fr; } }
+    .acc-box {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px;
+    }
+    .acc-box h3 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .meta-row { font-size: 13px; color: var(--muted); margin: 3px 0; }
+    .meta-row strong { color: var(--text); }
+    .acc-box a { color: var(--accent); text-decoration: none; font-size: 12px; }
+
+    .expl-list {
+      margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; gap: 6px;
+    }
+    .expl-chip {
+      font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: #10182b;
+    }
+    .expl-pos { border-color: rgba(34,197,94,0.4); color: #86efac; }
+    .expl-neg { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+
+    .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; align-items: center; }
+    input[type="text"], select {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      padding: 9px 12px; border-radius: 8px; font-size: 14px;
+    }
+    .golden-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 12px;
+    }
+    .golden-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .sub-accounts { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+    .sub-row {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 12px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+    }
+    .global-search {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; margin-bottom: 18px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+    }
+    .global-search input[type="text"] { flex: 1; min-width: 260px; background: var(--surface-2); }
+    .tab-badge {
+      display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+    }
+    .tab.active .tab-badge { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #7dd3fc; }
+    .pager { display: flex; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 14px; }
+    .pager span { font-size: 13px; color: var(--muted); }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: #1e293b; border: 1px solid var(--accent);
+      color: var(--text); padding: 12px 18px; border-radius: 10px; display: none; z-index: 999;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🎱 Bilard Entity Resolution <span class="pill pill-prob">CueScore + PZBil</span></h1>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <button class="btn btn-accent" onclick="triggerLiveSync()">⚡ Live Sync (14 dni)</button>
+      <button class="btn" onclick="triggerRetrain()">🧠 Doucz ML + Przelicz</button>
+      <button class="btn" onclick="refreshAll()">🔄 Odśwież</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div id="jobBanner" style="display:none; background:#172554; border:1px solid #38bdf8; border-radius:10px; padding:10px 14px; margin-bottom:14px; font-size:13px;"></div>
+    <div class="stats-grid" id="statsGrid"></div>
+
+    <div class="global-search">
+      <strong style="font-size:14px;">🔎 Szybkie szukanie (gotowi + do przejrzenia):</strong>
+      <input type="text" id="globalQuery" placeholder="Wpisz nazwisko, imię, pseudonim, miasto, klub, licencję lub ID (np. Kowalski, Lodz, Wendka)..." oninput="onGlobalSearchInput()" onkeydown="if(event.key==='Enter') runGlobalSearch()" />
+      <button class="btn btn-accent" onclick="runGlobalSearch()">Szukaj w obu</button>
+      <button class="btn" onclick="clearAllSearch()">Wyczyść</button>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="review" onclick="switchTab('review')">🔍 Do przejrzenia (Szara strefa) <span class="tab-badge" id="badgeReview">—</span></button>
+      <button class="tab" data-tab="golden" onclick="switchTab('golden')">🏆 Gotowi – Złota Baza Graczy <span class="tab-badge" id="badgeGolden">—</span></button>
+    </div>
+
+    <section id="tab-review">
+      <div class="toolbar">
+        <input type="text" id="reviewQuery" placeholder="Szukaj w kolejce do przejrzenia (imię, nazwisko, miasto, klub, sygnał)..." style="min-width:300px; flex:1;" oninput="onReviewSearchInput()" onkeydown="if(event.key==='Enter') { reviewOffset=0; loadReviewQueue(); }" />
+        <select id="reviewStatus" onchange="reviewOffset=0; loadReviewQueue()">
+          <option value="pending">Oczekujące (szara strefa)</option>
+          <option value="approved_merge">Zatwierdzone scalenia</option>
+          <option value="rejected_split">Odrzucone (Cannot-Link)</option>
+          <option value="skipped">Pominięte</option>
+          <option value="all">Wszystkie statusy</option>
+        </select>
+        <button class="btn btn-accent" onclick="reviewOffset=0; loadReviewQueue()">Szukaj</button>
+        <span id="reviewCount" style="color:var(--muted); font-size:13px;"></span>
+      </div>
+      <div id="reviewList"></div>
+      <div class="pager" id="reviewPager"></div>
+    </section>
+
+    <section id="tab-golden" style="display:none;">
+      <div class="toolbar">
+        <input type="text" id="goldenQuery" placeholder="Szukaj gotowych graczy (imię, nazwisko, alias, klub, miasto, licencja, ID)..." style="min-width:300px; flex:1;" oninput="onGoldenSearchInput()" onkeydown="if(event.key==='Enter') { goldenOffset=0; loadGoldenPlayers(); }" />
+        <select id="goldenFilter" onchange="goldenOffset=0; loadGoldenPlayers()">
+          <option value="all">Wszyscy Złoci Gracze</option>
+          <option value="cross_platform">Połączeni PZBil ↔ CueScore</option>
+          <option value="multi_account">Wielokontowi (scalenia / duplikaty)</option>
+          <option value="single_account">Pojedyncze konta</option>
+        </select>
+        <button class="btn btn-accent" onclick="goldenOffset=0; loadGoldenPlayers()">Szukaj</button>
+        <span id="goldenCount" style="color:var(--muted); font-size:13px;"></span>
+      </div>
+      <div id="goldenList"></div>
+      <div class="pager" id="goldenPager"></div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const REVIEW_LIMIT = 30;
+    const GOLDEN_LIMIT = 40;
+    let reviewOffset = 0;
+    let goldenOffset = 0;
+    let activeTab = 'review';
+    let debounceTimer = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    function badgeHtml(acc) {
+      if (acc.source === 'pzbil') return '<span class="pill pill-pzbil">PZBil Official</span>';
+      if (acc.badge === 'claimed') return '<span class="pill pill-cs-claimed">CueScore Claimed</span>';
+      return '<span class="pill pill-cs-unver">CueScore Unverified</span>';
+    }
+
+    function switchTab(name) {
+      activeTab = name;
+      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+      document.getElementById('tab-review').style.display = name === 'review' ? 'block' : 'none';
+      document.getElementById('tab-golden').style.display = name === 'golden' ? 'block' : 'none';
+      if (name === 'golden') loadGoldenPlayers();
+      else loadReviewQueue();
+    }
+
+    function onGlobalSearchInput() {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(runGlobalSearch, 250);
+    }
+
+    function runGlobalSearch() {
+      const q = document.getElementById('globalQuery').value;
+      document.getElementById('reviewQuery').value = q;
+      document.getElementById('goldenQuery').value = q;
+      reviewOffset = 0;
+      goldenOffset = 0;
+      loadReviewQueue();
+      loadGoldenPlayers();
+    }
+
+    function onReviewSearchInput() {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => { reviewOffset = 0; loadReviewQueue(); }, 250);
+    }
+
+    function onGoldenSearchInput() {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => { goldenOffset = 0; loadGoldenPlayers(); }, 250);
+    }
+
+    function clearAllSearch() {
+      document.getElementById('globalQuery').value = '';
+      document.getElementById('reviewQuery').value = '';
+      document.getElementById('goldenQuery').value = '';
+      reviewOffset = 0;
+      goldenOffset = 0;
+      loadReviewQueue();
+      loadGoldenPlayers();
+    }
+
+    function renderPager(elId, total, offset, limit, onChangeFn) {
+      const el = document.getElementById(elId);
+      if (total <= limit) { el.innerHTML = ''; return; }
+      const from = offset + 1;
+      const to = Math.min(offset + limit, total);
+      const hasPrev = offset > 0;
+      const hasNext = offset + limit < total;
+      el.innerHTML = `
+        <span>Wyniki ${from}–${to} z ${total}</span>
+        <button class="btn" ${hasPrev ? '' : 'disabled style="opacity:0.4;cursor:default;"'} onclick="${onChangeFn}(${Math.max(0, offset - limit)})">← Poprzednia</button>
+        <button class="btn" ${hasNext ? '' : 'disabled style="opacity:0.4;cursor:default;"'} onclick="${onChangeFn}(${offset + limit})">Następna →</button>
+      `;
+    }
+
+    function goReviewPage(newOffset) { reviewOffset = newOffset; loadReviewQueue(); window.scrollTo({top: 0, behavior: 'smooth'}); }
+    function goGoldenPage(newOffset) { goldenOffset = newOffset; loadGoldenPlayers(); window.scrollTo({top: 0, behavior: 'smooth'}); }
+
+    async function loadStats() {
+      const r = await fetch('/api/stats');
+      const s = await r.json();
+      const cards = [
+        ['Złoci Gracze (unikalni)', s.golden_players],
+        ['Połączeni PZBil ↔ CueScore', s.cross_platform_players],
+        ['Scalone wielokontowe', s.merged_multi_account_players],
+        ['Konta PZBil / CueScore', `${s.pzbil_accounts} / ${s.cuescore_accounts}`],
+        ['Do weryfikacji (szara strefa)', s.review_pending],
+        ['Blokady CANNOT-LINK', s.cannot_link_constraints],
+        ['Wspólne turnieje (Bridge)', s.tournament_links],
+        ['Etykiety Active Learning', s.ml_labels],
+      ];
+      document.getElementById('statsGrid').innerHTML = cards.map(([l, v]) => `
+        <div class="stat-card"><div class="label">${esc(l)}</div><div class="val">${esc(v)}</div></div>
+      `).join('');
+
+      const jb = document.getElementById('jobBanner');
+      if (s.job_status && (s.job_status.running || s.job_status.error)) {
+        jb.style.display = 'block';
+        jb.innerHTML = s.job_status.running
+          ? `⏳ W tle działa zadanie: <strong>${esc(s.job_status.last_job)}</strong>...`
+          : `⚠️ Błąd zadania ${esc(s.job_status.last_job)}: ${esc(s.job_status.error)}`;
+      } else {
+        jb.style.display = 'none';
+      }
+    }
+
+    function renderAccountBox(acc) {
+      const cities = Object.keys(acc.cities || {}).slice(0, 4).join(', ');
+      const branches = Object.entries(acc.branches || {}).map(([k,v]) => `${k}:${v}`).join(', ');
+      const years = acc.first_active_year ? `${acc.first_active_year}–${acc.last_active_year || '?'}` : '—';
+      return `
+        <div class="acc-box">
+          <h3>${esc(acc.full_name)} ${badgeHtml(acc)}</h3>
+          <div class="meta-row">ID: <strong>${esc(acc.account_uid)}</strong> ${acc.url ? `· <a href="${esc(acc.url)}" target="_blank">Profil ↗</a>` : ''}</div>
+          <div class="meta-row">Klub: <strong>${esc(acc.primary_club || '—')}</strong> · Miasto: <strong>${esc(acc.primary_city || cities || '—')}</strong></div>
+          <div class="meta-row">Rocznik: <strong>${esc(acc.birth_year || '—')}</strong> · Licencja: <strong>${esc(acc.license_no || '—')}</strong> · Kraj: <strong>${esc(acc.country_code || '—')}</strong></div>
+          <div class="meta-row">Aktywność: <strong>${esc(years)}</strong> · Turnieje: <strong>${acc.tournaments_count}</strong> · Mecze: <strong>${acc.matches_count}</strong> ${acc.elo_estimate ? `· Elo: <strong>${acc.elo_estimate}</strong>` : ''}</div>
+          ${branches ? `<div class="meta-row">Odmiany: <strong>${esc(branches)}</strong></div>` : ''}
+        </div>
+      `;
+    }
+
+    async function loadReviewQueue() {
+      const status = document.getElementById('reviewStatus').value;
+      const q = document.getElementById('reviewQuery').value;
+      const r = await fetch(`/api/review-queue?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}&limit=${REVIEW_LIMIT}&offset=${reviewOffset}`);
+      const data = await r.json();
+      document.getElementById('badgeReview').textContent = data.total;
+      document.getElementById('reviewCount').textContent = `Znaleziono: ${data.total} par`;
+      renderPager('reviewPager', data.total, reviewOffset, REVIEW_LIMIT, 'goReviewPage');
+      if (!data.items.length) {
+        document.getElementById('reviewList').innerHTML = '<div class="review-card" style="color:var(--muted);">Brak par pasujących do filtrów w kolejce 🎉</div>';
+        return;
+      }
+      document.getElementById('reviewList').innerHTML = data.items.map(it => {
+        const pct = (it.match_prob * 100).toFixed(1);
+        const expls = (it.explanation || [])
+          .filter(e => e.signal !== 'prior')
+          .map(e => `<span class="expl-chip ${e.weight >= 0 ? 'expl-pos' : 'expl-neg'}">${e.weight >= 0 ? '+' : ''}${e.weight}: ${esc(e.detail)}</span>`)
+          .join('');
+        const actions = it.status === 'pending' ? `
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-green" onclick="decideReview(${it.id}, 'approved_merge')">✅ Ta sama osoba (Scal)</button>
+            <button class="btn btn-red" onclick="decideReview(${it.id}, 'rejected_split')">❌ Różne osoby (Cannot-Link)</button>
+            <button class="btn" onclick="decideReview(${it.id}, 'skipped')">⏭️ Pomiń</button>
+          </div>
+        ` : `<span class="pill">${esc(it.status)}</span>`;
+
+        return `
+          <div class="review-card" id="rev-${it.id}">
+            <div class="review-header">
+              <div><span class="pill pill-prob">P(match) = ${pct}%</span> <span style="color:var(--muted); font-size:12px; margin-left:8px;">log-odds: ${it.bayes_log_odds}</span></div>
+              ${actions}
+            </div>
+            <div class="pair-grid">
+              ${renderAccountBox(it.account_a)}
+              ${renderAccountBox(it.account_b)}
+            </div>
+            <div class="expl-list">${expls}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function decideReview(id, decision) {
+      const r = await fetch(`/api/review-queue/${id}/decide`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ decision })
+      });
+      if (r.ok) {
+        const card = document.getElementById(`rev-${id}`);
+        if (card) card.remove();
+        showToast(decision === 'approved_merge' ? 'Scalono konta i dodano etykietę Active Learning!' : 'Zapisano blokadę CANNOT-LINK i etykietę ML!');
+        loadStats();
+        loadGoldenPlayers();
+      } else {
+        showToast('Błąd zapisu decyzji');
+      }
+    }
+
+    async function loadGoldenPlayers() {
+      const q = document.getElementById('goldenQuery').value;
+      const fm = document.getElementById('goldenFilter').value;
+      const r = await fetch(`/api/golden-players?q=${encodeURIComponent(q)}&filter_mode=${encodeURIComponent(fm)}&limit=${GOLDEN_LIMIT}&offset=${goldenOffset}`);
+      const data = await r.json();
+      document.getElementById('badgeGolden').textContent = data.total;
+      document.getElementById('goldenCount').textContent = `Łącznie: ${data.total} Złotych Graczy`;
+      renderPager('goldenPager', data.total, goldenOffset, GOLDEN_LIMIT, 'goGoldenPage');
+      if (!data.items.length) {
+        document.getElementById('goldenList').innerHTML = '<div class="golden-card" style="color:var(--muted);">Brak Złotych Graczy pasujących do zapytania.</div>';
+        return;
+      }
+      document.getElementById('goldenList').innerHTML = data.items.map(g => {
+        const subs = (g.accounts || []).map(a => `
+          <div class="sub-row">
+            <div>
+              ${badgeHtml(a)}
+              <strong style="margin-left:6px;">${esc(a.full_name)}</strong>
+              <span style="color:var(--muted); margin-left:6px;">(${esc(a.account_uid)} · ${esc(a.primary_city || a.primary_club || '—')} · turnieje: ${a.tournaments_count})</span>
+              ${a.url ? `<a href="${esc(a.url)}" target="_blank" style="color:var(--accent); margin-left:6px;">↗</a>` : ''}
+            </div>
+            <div>
+              <span style="font-size:11px; color:var(--muted); margin-right:8px;">${esc(a.link_method || '')} ${a.match_confidence ? `(${(a.match_confidence*100).toFixed(0)}%)` : ''}</span>
+              ${g.accounts_count > 1 ? `<button class="btn btn-red" style="padding:4px 8px; font-size:11px;" onclick="splitAccount('${esc(a.account_uid)}')">Rozdziel</button>` : ''}
+            </div>
+          </div>
+        `).join('');
+        return `
+          <div class="golden-card">
+            <div class="golden-top">
+              <div>
+                <strong style="font-size:16px;">${esc(g.canonical_name)}</strong>
+                <span style="color:var(--muted); font-size:12px; margin-left:8px;">${esc(g.golden_id)}</span>
+                ${g.birth_year ? `<span class="pill" style="margin-left:6px; border:1px solid var(--border);">ur. ${g.birth_year}</span>` : ''}
+                ${g.license_no ? `<span class="pill" style="margin-left:6px; border:1px solid var(--border);">lic. ${esc(g.license_no)}</span>` : ''}
+              </div>
+              <div style="font-size:13px; color:var(--muted);">
+                Klub: <strong style="color:var(--text);">${esc(g.primary_club || '—')}</strong> · Miasto: <strong style="color:var(--text);">${esc(g.primary_city || '—')}</strong> · Turnieje: <strong>${g.tournaments_total}</strong>
+              </div>
+            </div>
+            <div class="sub-accounts">${subs}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function splitAccount(uid) {
+      if (!confirm(`Odłączyć konto ${uid} od tego Złotego Gracza i dodać trwałą blokadę CANNOT-LINK?`)) return;
+      const r = await fetch('/api/golden-players/split', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ account_uid: uid })
+      });
+      if (r.ok) {
+        showToast('Rozdzielono konto i dodano blokadę CANNOT-LINK');
+        loadGoldenPlayers();
+        loadStats();
+      }
+    }
+
+    async function triggerLiveSync() {
+      const r = await fetch('/api/jobs/live-sync?days_back=14', { method: 'POST' });
+      const d = await r.json();
+      showToast(r.ok ? 'Uruchomiono Live Sync w tle!' : (d.detail || 'Błąd'));
+      loadStats();
+    }
+
+    async function triggerRetrain() {
+      const r = await fetch('/api/jobs/retrain-and-resolve', { method: 'POST' });
+      const d = await r.json();
+      showToast(r.ok ? 'Uruchomiono kalibrację Splink EM + Active Learning + ER w tle!' : (d.detail || 'Błąd'));
+      loadStats();
+    }
+
+    function refreshAll() { loadStats(); loadReviewQueue(); loadGoldenPlayers(); }
+    refreshAll();
+  </script>
+</body>
+</html>
