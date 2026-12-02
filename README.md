@@ -66,7 +66,7 @@ Wymagany **Python 3.12+**. Z katalogu głównego repozytorium:
 # Windows (PowerShell)
 cd backend
 python -m venv .venv
-.\venv\Scripts\activate
+.\.venv\Scripts\activate
 .\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\pip.exe install --no-deps --no-build-isolation -e .
 ```
