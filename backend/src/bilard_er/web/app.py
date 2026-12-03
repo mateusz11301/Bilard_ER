@@ -170,6 +170,8 @@ def api_decide_review(review_id: int, req: ReviewDecisionReq) -> dict[str, Any]:
         return engine.apply_human_decision(review_id, req.decision, req.reviewer)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     finally:
         conn.close()
 

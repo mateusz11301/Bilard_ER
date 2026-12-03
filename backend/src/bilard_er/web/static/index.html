@@ -172,6 +172,8 @@
           <option value="pending">Oczekujące (szara strefa)</option>
           <option value="approved_merge">Zatwierdzone scalenia</option>
           <option value="rejected_split">Odrzucone (Cannot-Link)</option>
+          <option value="auto_resolved_conflict">Wykluczone przechodnio (1==2≠3)</option>
+          <option value="auto_resolved_merged">Scalone przechodnio (już razem)</option>
           <option value="skipped">Pominięte</option>
           <option value="all">Wszystkie statusy</option>
         </select>
@@ -349,13 +351,20 @@
           .filter(e => e.signal !== 'prior')
           .map(e => `<span class="expl-chip ${e.weight >= 0 ? 'expl-pos' : 'expl-neg'}">${e.weight >= 0 ? '+' : ''}${e.weight}: ${esc(e.detail)}</span>`)
           .join('');
+        const statusLabels = {
+          approved_merge: '✅ Zatwierdzone scalenie',
+          rejected_split: '❌ Różne osoby (Cannot-Link)',
+          auto_resolved_conflict: '⚡ Wykluczone przechodnio (1==2≠3)',
+          auto_resolved_merged: '⚡ Scalone przechodnio (już razem)',
+          skipped: '⏭️ Pominięte',
+        };
         const actions = it.status === 'pending' ? `
           <div style="display:flex; gap:8px;">
             <button class="btn btn-green" onclick="decideReview(${it.id}, 'approved_merge')">✅ Ta sama osoba (Scal)</button>
             <button class="btn btn-red" onclick="decideReview(${it.id}, 'rejected_split')">❌ Różne osoby (Cannot-Link)</button>
             <button class="btn" onclick="decideReview(${it.id}, 'skipped')">⏭️ Pomiń</button>
           </div>
-        ` : `<span class="pill">${esc(it.status)}</span>`;
+        ` : `<span class="pill" style="border:1px solid var(--border);">${esc(statusLabels[it.status] || it.status)}</span>`;
 
         return `
           <div class="review-card" id="rev-${it.id}">
@@ -373,20 +382,38 @@
       }).join('');
     }
 
+    function formatAutoClosedSuffix(data) {
+      const c = Number(data?.auto_closed_conflicts || 0);
+      const m = Number(data?.auto_closed_merged || 0);
+      const total = c + m;
+      if (!total) return '';
+      const parts = [];
+      if (c > 0) parts.push(`${c} wyklucz.`);
+      if (m > 0) parts.push(`${m} już scalonych`);
+      return ` (+${total} par zamkniętych przechodnio: ${parts.join(', ')})`;
+    }
+
     async function decideReview(id, decision) {
       const r = await fetch(`/api/review-queue/${id}/decide`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ decision })
       });
+      let data = {};
+      try { data = await r.json(); } catch (_) {}
       if (r.ok) {
-        const card = document.getElementById(`rev-${id}`);
-        if (card) card.remove();
-        showToast(decision === 'approved_merge' ? 'Scalono konta i dodano etykietę Active Learning!' : 'Zapisano blokadę CANNOT-LINK i etykietę ML!');
+        const suffix = formatAutoClosedSuffix(data);
+        const baseMsg = decision === 'approved_merge'
+          ? 'Scalono konta i dodano etykietę Active Learning!'
+          : decision === 'rejected_split'
+            ? 'Zapisano blokadę CANNOT-LINK i etykietę ML!'
+            : 'Pominięto parę.';
+        showToast(baseMsg + suffix);
+        loadReviewQueue();
         loadStats();
         loadGoldenPlayers();
       } else {
-        showToast('Błąd zapisu decyzji');
+        showToast(data.detail || 'Błąd zapisu decyzji');
       }
     }
 
@@ -443,10 +470,15 @@
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ account_uid: uid })
       });
+      let data = {};
+      try { data = await r.json(); } catch (_) {}
       if (r.ok) {
-        showToast('Rozdzielono konto i dodano blokadę CANNOT-LINK');
+        showToast('Rozdzielono konto i dodano blokadę CANNOT-LINK' + formatAutoClosedSuffix(data));
+        loadReviewQueue();
         loadGoldenPlayers();
         loadStats();
+      } else {
+        showToast(data.detail || 'Błąd rozdzielania konta');
       }
     }
 

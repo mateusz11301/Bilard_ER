@@ -86,8 +86,10 @@ class EntityResolutionEngine:
         blocked_by_constraint = 0
         now = utc_now()
 
-        # Clear stale pending items (keep already decided human reviews!)
-        self.conn.execute("DELETE FROM review_queue WHERE status='pending'")
+        # Clear stale pending & transitive auto-resolved items (keep explicit human decisions!)
+        self.conn.execute(
+            "DELETE FROM review_queue WHERE status IN ('pending', 'auto_resolved_conflict', 'auto_resolved_merged')"
+        )
 
         for cr in cand_rows:
             uid_a, uid_b = cr["a"], cr["b"]
@@ -134,6 +136,13 @@ class EntityResolutionEngine:
         for cluster in clus.clusters:
             upsert_golden_cluster(self.conn, cluster, confidence_map=best_conf)
 
+        # Transitive closure pruning: if 1==2 != 3==4, close (1,3), (1,4), (2,4) as conflict
+        # and close any pending pair whose endpoints already landed in the same golden cluster!
+        pruned = self.prune_review_queue(extra_cannot_links=set(cannot_link_pairs.keys()))
+        remaining_pending = int(
+            self.conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0]
+        )
+
         self.repo.log_audit(
             "batch_resolve",
             "",
@@ -143,7 +152,9 @@ class EntityResolutionEngine:
                 "auto_edges": auto_edges,
                 "golden_players": len(clus.clusters),
                 "blocked_transitive_merges": len(clus.blocked_merges),
-                "review_queued": review_candidates,
+                "review_queued": remaining_pending,
+                "review_pruned_conflicts": pruned["auto_closed_conflicts"],
+                "review_pruned_merged": pruned["auto_closed_merged"],
             },
         )
         self.conn.commit()
@@ -155,7 +166,9 @@ class EntityResolutionEngine:
             "blocked_by_hard_constraint": blocked_by_constraint,
             "auto_merge_edges": auto_edges,
             "blocked_transitive_merges": len(clus.blocked_merges),
-            "review_queue_added": review_candidates,
+            "review_queue_added": remaining_pending,
+            "review_pruned_conflicts": pruned["auto_closed_conflicts"],
+            "review_pruned_merged": pruned["auto_closed_merged"],
             "golden_players": len(clus.clusters),
             "merged_multi_account_clusters": sum(1 for c in clus.clusters if len(c) > 1),
         }
@@ -219,6 +232,7 @@ class EntityResolutionEngine:
                 gid = cur_gid
                 members = self._get_cluster_members(gid)
                 upsert_golden_cluster(self.conn, members, golden_id=gid)
+            self.prune_review_queue()
             self.conn.commit()
             return {"action": "standalone", "golden_id": gid, "review_queued": queued}
 
@@ -232,6 +246,7 @@ class EntityResolutionEngine:
             if target_gid == cur_gid:
                 members = self._get_cluster_members(target_gid)
                 upsert_golden_cluster(self.conn, members, golden_id=target_gid)
+                self.prune_review_queue()
                 self.conn.commit()
                 return {"action": "refreshed", "golden_id": target_gid, "review_queued": queued}
 
@@ -255,11 +270,13 @@ class EntityResolutionEngine:
                 target_gid,
                 {"account_uid": account_uid, "matched_with": cuid, "prob": prob, "method": method},
             )
+            self.prune_review_queue()
             self.conn.commit()
             return {"action": "merged", "golden_id": target_gid, "matched_with": cuid, "prob": prob, "review_queued": queued}
 
         # All auto candidates conflicted at cluster level -> stay standalone
         gid = cur_gid or upsert_golden_cluster(self.conn, {account_uid})
+        self.prune_review_queue()
         self.conn.commit()
         return {"action": "standalone_after_conflict", "golden_id": gid, "review_queued": queued}
 
@@ -279,12 +296,22 @@ class EntityResolutionEngine:
         uid_a, uid_b = ordered_pair(row["account_uid_a"], row["account_uid_b"])
         now = utc_now()
 
-        self.conn.execute(
-            "UPDATE review_queue SET status=?, decided_by=?, decided_at=? WHERE id=?",
-            (decision, reviewer, now, review_id),
-        )
-
         if decision == "approved_merge":
+            # Guard against merging two clusters that have an indirect CANNOT_LINK between other members
+            la = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_a,)).fetchone()
+            lb = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid_b,)).fetchone()
+            members_a = self._get_cluster_members(la["golden_id"]) if la else {uid_a}
+            members_b = self._get_cluster_members(lb["golden_id"]) if lb else {uid_b}
+            if members_a != members_b and self._clusters_have_conflict(members_a, members_b, ignore_pair=(uid_a, uid_b)):
+                raise RuntimeError(
+                    "Konflikt przechodni CANNOT-LINK: inne konta w tych klastrach zostały wcześniej wykluczone jako różne osoby. "
+                    "Jeśli to błąd wcześniejszego scalenia, najpierw użyj przycisku 'Rozdziel' w Złotej Bazie Graczy."
+                )
+
+            self.conn.execute(
+                "UPDATE review_queue SET status=?, decided_by=?, decided_at=? WHERE id=?",
+                (decision, reviewer, now, review_id),
+            )
             # Persist human MUST_LINK + positive Active Learning training label
             self.conn.execute(
                 "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='CANNOT_LINK'",
@@ -300,11 +327,21 @@ class EntityResolutionEngine:
             )
             # Merge their two golden clusters immediately!
             gid = self._merge_two_accounts_now(uid_a, uid_b, method="human_approved")
-            self.repo.log_audit("human_merge", gid, {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer})
+            # Propagate transitive equivalence & cluster-level CANNOT_LINK across pending review queue
+            pruned = self.prune_review_queue()
+            self.repo.log_audit(
+                "human_merge",
+                gid,
+                {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer, **pruned},
+            )
             self.conn.commit()
-            return {"status": "merged", "golden_id": gid, "uid_a": uid_a, "uid_b": uid_b}
+            return {"status": "merged", "golden_id": gid, "uid_a": uid_a, "uid_b": uid_b, **pruned}
 
         elif decision == "rejected_split":
+            self.conn.execute(
+                "UPDATE review_queue SET status=?, decided_by=?, decided_at=? WHERE id=?",
+                (decision, reviewer, now, review_id),
+            )
             # Persist human CANNOT_LINK + negative Active Learning training label
             self.conn.execute(
                 "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='MUST_LINK'",
@@ -320,10 +357,20 @@ class EntityResolutionEngine:
             )
             # If they happened to be in the same golden cluster, split them cleanly!
             self._split_if_same_cluster(uid_a, uid_b)
-            self.repo.log_audit("human_reject", "", {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer})
+            # Propagate transitive cluster-level CANNOT_LINK (1==2 != 3==4 => close 1!=3, 1!=4, 2!=4)
+            pruned = self.prune_review_queue()
+            self.repo.log_audit(
+                "human_reject",
+                "",
+                {"uid_a": uid_a, "uid_b": uid_b, "reviewer": reviewer, **pruned},
+            )
             self.conn.commit()
-            return {"status": "rejected_and_blocked", "uid_a": uid_a, "uid_b": uid_b}
+            return {"status": "rejected_and_blocked", "uid_a": uid_a, "uid_b": uid_b, **pruned}
 
+        self.conn.execute(
+            "UPDATE review_queue SET status=?, decided_by=?, decided_at=? WHERE id=?",
+            (decision, reviewer, now, review_id),
+        )
         self.conn.commit()
         return {"status": "skipped", "review_id": review_id}
 
@@ -339,13 +386,84 @@ class EntityResolutionEngine:
 
         remaining = members - {account_uid}
         for other in remaining:
+            a, b = ordered_pair(account_uid, other)
+            self.conn.execute(
+                "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='MUST_LINK'",
+                (a, b),
+            )
             self.repo.add_constraint(account_uid, other, "CANNOT_LINK", f"Ręczne rozdzielenie ({reviewer})", "human")
 
         upsert_golden_cluster(self.conn, remaining, golden_id=old_gid)
         new_gid = upsert_golden_cluster(self.conn, {account_uid})
-        self.repo.log_audit("manual_split", new_gid, {"detached": account_uid, "from_golden_id": old_gid})
+        pruned = self.prune_review_queue()
+        self.repo.log_audit("manual_split", new_gid, {"detached": account_uid, "from_golden_id": old_gid, **pruned})
         self.conn.commit()
-        return {"status": "split", "old_golden_id": old_gid, "new_golden_id": new_gid}
+        return {"status": "split", "old_golden_id": old_gid, "new_golden_id": new_gid, **pruned}
+
+    # ------------------------------------------------------------------
+    # Transitive Cluster Closure for Review Queue (1==2 != 3==4)
+    # ------------------------------------------------------------------
+    def prune_review_queue(
+        self,
+        extra_cannot_links: set[tuple[str, str]] | None = None,
+    ) -> dict[str, int]:
+        """
+        Enforce equivalence + negation transitivity on pending `review_queue` items:
+          - If cluster(a) == cluster(b): already merged -> close as 'auto_resolved_merged'.
+          - If ANY member of cluster(a) has CANNOT_LINK with ANY member of cluster(b):
+            e.g. 1 == 2 != 3 == 4 implies 1 != 3, 1 != 4, 2 != 4 -> close as 'auto_resolved_conflict'.
+        """
+        pending = self.conn.execute(
+            "SELECT id, account_uid_a, account_uid_b FROM review_queue WHERE status='pending'"
+        ).fetchall()
+        if not pending:
+            return {"auto_closed_conflicts": 0, "auto_closed_merged": 0}
+
+        # Map every account_uid -> golden_id (fallback to singleton account_uid if unlinked)
+        uid_to_gid: dict[str, str] = {
+            r["account_uid"]: r["golden_id"]
+            for r in self.conn.execute("SELECT account_uid, golden_id FROM identity_links").fetchall()
+        }
+
+        def gid_of(uid: str) -> str:
+            return uid_to_gid.get(uid, f"__singleton__:{uid}")
+
+        # Lift all CANNOT_LINK edges to cluster-pair level: (gid1, gid2)
+        cluster_conflicts: set[tuple[str, str]] = set()
+        for r in self.conn.execute(
+            "SELECT account_uid_a, account_uid_b FROM pairwise_constraints WHERE constraint_type='CANNOT_LINK'"
+        ).fetchall():
+            ga = gid_of(r["account_uid_a"])
+            gb = gid_of(r["account_uid_b"])
+            if ga != gb:
+                cluster_conflicts.add(ordered_pair(ga, gb))
+
+        if extra_cannot_links:
+            for u, v in extra_cannot_links:
+                ga, gb = gid_of(u), gid_of(v)
+                if ga != gb:
+                    cluster_conflicts.add(ordered_pair(ga, gb))
+
+        now = utc_now()
+        closed_conflicts = 0
+        closed_merged = 0
+        for r in pending:
+            ga = gid_of(r["account_uid_a"])
+            gb = gid_of(r["account_uid_b"])
+            if ga == gb:
+                self.conn.execute(
+                    "UPDATE review_queue SET status='auto_resolved_merged', decided_by='transitive_closure', decided_at=? WHERE id=?",
+                    (now, r["id"]),
+                )
+                closed_merged += 1
+            elif ordered_pair(ga, gb) in cluster_conflicts:
+                self.conn.execute(
+                    "UPDATE review_queue SET status='auto_resolved_conflict', decided_by='transitive_closure', decided_at=? WHERE id=?",
+                    (now, r["id"]),
+                )
+                closed_conflicts += 1
+
+        return {"auto_closed_conflicts": closed_conflicts, "auto_closed_merged": closed_merged}
 
     # ------------------------------------------------------------------
     # Helpers
@@ -355,7 +473,7 @@ class EntityResolutionEngine:
         existing = self.conn.execute(
             "SELECT status FROM review_queue WHERE account_uid_a=? AND account_uid_b=?", (a, b)
         ).fetchone()
-        if existing and existing["status"] != "pending":
+        if existing and existing["status"] in ("approved_merge", "rejected_split", "skipped"):
             return
         self.conn.execute(
             """
@@ -367,7 +485,10 @@ class EntityResolutionEngine:
                 match_prob=excluded.match_prob,
                 bayes_log_odds=excluded.bayes_log_odds,
                 features_json=excluded.features_json,
-                explanation_json=excluded.explanation_json
+                explanation_json=excluded.explanation_json,
+                status='pending',
+                decided_by='',
+                decided_at=''
             """,
             (
                 a, b, res.match_prob, res.log_odds,
@@ -383,12 +504,20 @@ class EntityResolutionEngine:
         ).fetchall()
         return {r["account_uid"] for r in rows}
 
-    def _clusters_have_conflict(self, set_a: set[str], set_b: set[str]) -> bool:
+    def _clusters_have_conflict(
+        self,
+        set_a: set[str],
+        set_b: set[str],
+        ignore_pair: tuple[str, str] | None = None,
+    ) -> bool:
+        ignored = ordered_pair(ignore_pair[0], ignore_pair[1]) if ignore_pair else None
         for u in set_a:
             for v in set_b:
                 if u == v:
                     continue
                 a, b = ordered_pair(u, v)
+                if ignored and (a, b) == ignored:
+                    continue
                 row = self.conn.execute(
                     "SELECT 1 FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='CANNOT_LINK'",
                     (a, b),
