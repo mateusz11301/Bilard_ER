@@ -127,12 +127,18 @@ def test_precision_guardrails_distinct_surnames_siblings_travel_and_placeholders
         bia_lat, bia_lng = POLISH_CITIES["bialystok"]
         lod_lat, lod_lng = POLISH_CITIES["lodz"]
 
-        # 1. Placeholder accounts ("Wolny Los1", "Wolny Los 11", "BYE") must be rejected at ingestion
+        # 1. Placeholder & team/doubles accounts must be rejected at ingestion
         cs = CueScoreConnector(repo)
         assert cs._ingest_player_object({"playerId": 9001, "name": "Wolny Los1"}) is None
         assert cs._ingest_player_object({"playerId": 9002, "name": "Wolny Los 11"}) is None
         assert cs._ingest_player_object({"playerId": 9003, "name": "W.O."}) is None
+        assert cs._ingest_player_object({"playerId": 15478708, "name": "Paweł Ostrowski/ Piotr Wójcik"}) is None
+        assert cs._ingest_player_object({"playerId": 9005, "name": "Team A", "teamId": 55}) is None
         assert cs._ingest_player_object({"playerId": 9004, "name": "Janusz Testowy"}) is not None
+
+        # Pre-existing legacy team/doubles rows in DB must be purged cleanly during batch resolve
+        u_legacy_pair = repo.upsert_account(source="cuescore", source_id="15478708", full_name="Paweł Ostrowski/ Piotr Wójcik", badge="unverified")
+        u_legacy_team = repo.upsert_account(source="pzbil", source_id="7413", full_name="- UKS 13 Joker -", badge="pzbil_official")
 
         # 2. Distinct surnames in same city with shared opponents MUST NOT auto-merge
         u_kow = repo.upsert_account(source="cuescore", source_id="101", full_name="Marcin Kowalewski", badge="claimed", primary_city="warszawa", primary_lat=waw_lat, primary_lng=waw_lng)
@@ -176,6 +182,7 @@ def test_precision_guardrails_distinct_surnames_siblings_travel_and_placeholders
         assert gid_of(u_paw) != gid_of(u_pal), "Artur Pawłowski and Artur Pałkowski MUST NOT merge!"
         assert gid_of(u_sib1) != gid_of(u_sib2), "Siblings Maciej and Marceli Czarnecki MUST NOT merge!"
         assert gid_of(u_nat_pz) == gid_of(u_nat_cs), "National championship travel match with tournament bridge MUST auto-merge!"
+        assert conn.execute("SELECT 1 FROM source_accounts WHERE account_uid IN (?, ?)", (u_legacy_pair, u_legacy_team)).fetchone() is None
     finally:
         conn.close()
 
@@ -209,55 +216,60 @@ def test_transitive_equivalence_and_negation_closure(tmp_path: Path):
                 (x, y),
             ).fetchone()
 
+        def pending_count() -> int:
+            return int(conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0])
+
         def gid_of(u: str) -> str:
             return conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (u,)).fetchone()["golden_id"]
 
-        # Initially all 15 pairs of 6 identical unverified accounts should be pending in review_queue
-        assert conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0] == 15
+        # Initially all 15 pairs of 6 identical unverified accounts should be pending
+        assert pending_count() == 15
 
-        # Step 1: 1 == 2
+        # Step 1: 1 == 2 -> immediately collapses 4 duplicate cluster pairs: (2,3), (2,4), (2,5), (2,6)
         res1 = engine.apply_human_decision(rev_row(u1, u2)["id"], "approved_merge")
         assert res1["status"] == "merged"
+        assert res1["auto_closed_duplicates"] == 4
         assert gid_of(u1) == gid_of(u2)
+        assert pending_count() == 10
+        for other in (u3, u4, u5, u6):
+            assert rev_row(u2, other)["status"] == "auto_resolved_duplicate"
 
-        # Step 2: 2 != 3  ==>  transitively 1 != 3 MUST be auto-closed immediately!
-        res2 = engine.apply_human_decision(rev_row(u2, u3)["id"], "rejected_split")
-        assert res2["auto_closed_conflicts"] == 1
-        assert rev_row(u1, u3)["status"] == "auto_resolved_conflict"
+        # Step 2: {1,2} != {3} via rejecting the single remaining representative (1, 3)
+        res2 = engine.apply_human_decision(rev_row(u1, u3)["id"], "rejected_split")
+        assert res2["status"] == "rejected_and_blocked"
+        assert pending_count() == 9
 
-        # Step 3: 3 == 4  ==>  transitively 1 != 4 AND 2 != 4 MUST be auto-closed immediately!
+        # Step 3: 3 == 4 ->
+        #   - (1, 4) crosses {1,2} != {3,4} => auto_resolved_conflict
+        #   - (4, 5) and (4, 6) duplicate (3, 5) and (3, 6) => auto_resolved_duplicate
         res3 = engine.apply_human_decision(rev_row(u3, u4)["id"], "approved_merge")
-        assert res3["auto_closed_conflicts"] == 2
+        assert res3["auto_closed_conflicts"] == 1
+        assert res3["auto_closed_duplicates"] == 2
         assert rev_row(u1, u4)["status"] == "auto_resolved_conflict"
-        assert rev_row(u2, u4)["status"] == "auto_resolved_conflict"
+        assert rev_row(u4, u5)["status"] == "auto_resolved_duplicate"
+        assert rev_row(u4, u6)["status"] == "auto_resolved_duplicate"
+        assert pending_count() == 5  # (1,5), (1,6), (3,5), (3,6), (5,6)
 
-        # Step 4: Expand left side with 1 == 5
-        #  - (2, 5) is already in the same cluster -> auto_resolved_merged
-        #  - (5, 3) and (5, 4) cross the conflict boundary -> auto_resolved_conflict
+        # Step 4: Expand left side with 1 == 5 ->
+        #   - (3, 5) now crosses {1,2,5} != {3,4} => auto_resolved_conflict
+        #   - (5, 6) duplicates (1, 6) => auto_resolved_duplicate
         res4 = engine.apply_human_decision(rev_row(u1, u5)["id"], "approved_merge")
-        assert res4["auto_closed_merged"] == 1
-        assert res4["auto_closed_conflicts"] == 2
-        assert rev_row(u2, u5)["status"] == "auto_resolved_merged"
-        assert rev_row(u5, u3)["status"] == "auto_resolved_conflict"
-        assert rev_row(u5, u4)["status"] == "auto_resolved_conflict"
+        assert res4["auto_closed_conflicts"] == 1
+        assert res4["auto_closed_duplicates"] == 1
+        assert rev_row(u3, u5)["status"] == "auto_resolved_conflict"
+        assert rev_row(u5, u6)["status"] == "auto_resolved_duplicate"
+        assert pending_count() == 2  # only (1,6) and (3,6) left!
 
-        # Step 5: Expand right side with 4 == 6
-        #  - (3, 6) -> auto_resolved_merged
-        #  - (1, 6), (2, 6), (5, 6) -> auto_resolved_conflict
-        res5 = engine.apply_human_decision(rev_row(u4, u6)["id"], "approved_merge")
-        assert res5["auto_closed_merged"] == 1
-        assert res5["auto_closed_conflicts"] == 3
-        assert rev_row(u3, u6)["status"] == "auto_resolved_merged"
+        # Step 5: Expand right side with 3 == 6 ->
+        #   - (1, 6) now crosses {1,2,5} != {3,4,6} => auto_resolved_conflict
+        res5 = engine.apply_human_decision(rev_row(u3, u6)["id"], "approved_merge")
+        assert res5["auto_closed_conflicts"] == 1
         assert rev_row(u1, u6)["status"] == "auto_resolved_conflict"
-        assert rev_row(u2, u6)["status"] == "auto_resolved_conflict"
-        assert rev_row(u5, u6)["status"] == "auto_resolved_conflict"
-
-        # Zero pending pairs should remain!
-        assert conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0] == 0
+        assert pending_count() == 0
 
         # Guardrail: trying to force-merge conflicting clusters via an indirect pair raises RuntimeError
         with pytest.raises(RuntimeError, match="Konflikt przechodni"):
-            engine.apply_human_decision(rev_row(u1, u4)["id"], "approved_merge")
+            engine.apply_human_decision(rev_row(u2, u4)["id"], "approved_merge")
 
         # Batch re-run MUST keep {1,2,5} and {3,4,6} strictly separated and NEVER re-queue any cross pair
         batch_res = engine.resolve_all_batch(rebuild_features=False)
@@ -265,21 +277,27 @@ def test_transitive_equivalence_and_negation_closure(tmp_path: Path):
         assert gid_of(u1) == gid_of(u2) == gid_of(u5)
         assert gid_of(u3) == gid_of(u4) == gid_of(u6)
         assert gid_of(u1) != gid_of(u3)
-        assert conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0] == 0
+        assert pending_count() == 0
 
-        # Live resolution of a 7th account that matches {1,2,5} via MUST_LINK MUST auto-close pending pairs to {3,4,6}
+        # Manual split of u5 from {1,2,5} must cleanly reopen u5's comparison against {3,4,6} (just 1 deduplicated card!)
+        split_res = engine.manual_split_account(u5)
+        assert split_res["status"] == "split"
+        assert gid_of(u5) != gid_of(u1)
+        assert pending_count() == 1  # single representative comparing {u5} vs {3,4,6}
+
+        # Live resolution of a 7th account matching {1,2} via MUST_LINK MUST auto-close pending pairs to {3,4,6}
         u7 = repo.upsert_account(source="cuescore", source_id="hom_7", full_name="Michał Zieliński", badge="unverified")
         repo.add_constraint(u1, u7, "MUST_LINK", "test live link", "human")
         conn.commit()
         live_out = engine.resolve_account_live(u7)
         assert live_out["action"] == "merged"
         assert gid_of(u7) == gid_of(u1)
-        assert conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0] == 0
         for other in (u3, u4, u6):
             row = rev_row(u7, other)
             if row:
                 assert row["status"] == "auto_resolved_conflict"
     finally:
         conn.close()
+
 
 

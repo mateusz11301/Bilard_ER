@@ -76,7 +76,7 @@ def constrained_graph_clustering(
         if ra == rb:
             continue
         conflict_reason = cluster_conflict(ra, rb)
-        if conflict_reason is not None and edge.method != "human_approved":
+        if conflict_reason is not None:
             blocked.append((edge.uid_a, edge.uid_b, edge.weight, conflict_reason))
             continue
         # Union smaller into larger

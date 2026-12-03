@@ -369,3 +369,68 @@ def infer_gender_from_name(norm_first: str) -> str:
     if len(tok) >= 3 and tok.endswith("a"):
         return "F"
     return "M"
+
+
+_PLACEHOLDER_NAME_RE = re.compile(
+    r"^(?:"
+    r"wolny\s*los(?:\s*\d+)?|"
+    r"bye(?:\s*\d+)?|"
+    r"walkover(?:\s*\d+)?|"
+    r"w\.?\s*o\.?(?:\s*\d+)?|"
+    r"tbd(?:\s*\d+)?|"
+    r"vacant(?:\s*\d+)?|"
+    r"slot(?:\s*\d+)?|"
+    r"brak(?:\s+gracza)?(?:\s*\d+)?|"
+    r"gracz(?:\s*\d+)?|"
+    r"player(?:\s*\d+)?|"
+    r"para(?:\s*\d+)?|"
+    r"druzyna(?:\s*\d+)?|"
+    r"zespol(?:\s*\d+)?|"
+    r"team(?:\s*\d+)?|"
+    r"[\W\d_]+"
+    r")$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_TEAM_PREFIX_RE = re.compile(
+    r"^(?:team|druzyna|zespol|duet|para)\s+\S+",
+    re.IGNORECASE,
+)
+
+_PAIR_CONJUNCTION_RE = re.compile(
+    r"^\S+\s+\S+\s+(?:i|and)\s+\S+\s+\S+$",
+    re.IGNORECASE,
+)
+
+
+def non_individual_reason(raw_name: str) -> str | None:
+    """
+    Detect non-individual accounts that should NOT enter the individual players database:
+      - Tournament placeholders: 'Wolny Los', 'BYE', 'W.O.', 'TBD', 'Gracz 1'
+      - Doubles / team pairs: 'Paweł Ostrowski/ Piotr Wójcik', 'A & B', 'A + B', 'A B i C D'
+      - PZBil / CueScore club-team wrappers: '- UKS 13 Joker -', '- Green Club -', '- UKS Promyk'
+      - Explicit team labels: 'Team ...', 'Drużyna ...', 'Zespół ...', 'Para ...'
+
+    Preserves real individual players with hyphenated surnames ('Buczyńska - Wojtas'),
+    quoted nicknames ('Tomek "Wendka" Wendicki'), and club tags ('GKS Adam Polak').
+    """
+    s = (raw_name or "").strip()
+    if not s:
+        return "empty"
+    if any(sep in s for sep in ("/", "&", "+", "|")):
+        return "pair_or_team_separator"
+    if s.startswith("-"):
+        return "dash_team_entry"
+    norm = normalize_text(s)
+    if not norm or _PLACEHOLDER_NAME_RE.match(norm):
+        return "placeholder"
+    if _EXPLICIT_TEAM_PREFIX_RE.match(norm):
+        return "team_prefix"
+    if _PAIR_CONJUNCTION_RE.match(norm):
+        return "pair_conjunction"
+    return None
+
+
+def is_non_individual_name(raw_name: str) -> bool:
+    return non_individual_reason(raw_name) is not None
+

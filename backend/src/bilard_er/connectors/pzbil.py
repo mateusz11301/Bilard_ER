@@ -12,7 +12,7 @@ from bilard_er.config import SYNC_CONFIG
 from bilard_er.connectors.http_client import PoliteAsyncClient
 from bilard_er.db.repository import Repository
 from bilard_er.normalization.geo import extract_city_from_text
-from bilard_er.normalization.names import normalize_text
+from bilard_er.normalization.names import is_non_individual_name, normalize_text
 
 BASE = SYNC_CONFIG.pzbil_base
 
@@ -199,9 +199,11 @@ class PZBilConnector:
                 batch = pages_to_fetch[i : i + 24]
                 await asyncio.gather(*[_fetch_page(p) for p in batch])
 
-            # Upsert catalog basics immediately
+            # Upsert catalog basics immediately (skipping club/team entries like '- UKS 13 Joker -')
             new_or_updated_uids: list[str] = []
             for pid, info in discovered.items():
+                if is_non_individual_name(info["name"]):
+                    continue
                 norm_city, lat, lng = self._resolve_club_geo(info.get("club_id", ""), info.get("club_name", ""))
                 uid = self.repo.upsert_account(
                     source="pzbil",
@@ -229,7 +231,11 @@ class PZBilConnector:
                     ).fetchall()
                     existing_done = {r["source_id"] for r in rows}
 
-                to_fetch = [(pid, info) for pid, info in discovered.items() if pid not in existing_done]
+                to_fetch = [
+                    (pid, info)
+                    for pid, info in discovered.items()
+                    if pid not in existing_done and not is_non_individual_name(info["name"])
+                ]
                 if profile_limit is not None:
                     to_fetch = to_fetch[:profile_limit]
 
@@ -241,6 +247,10 @@ class PZBilConnector:
                     parsed = self._parse_player_profile(pid, info["name"], info["url"], phtml)
                     self.repo.save_raw("pzbil", "player_profile", pid, parsed)
 
+                    resolved_name = parsed.get("name") or info["name"]
+                    if is_non_individual_name(resolved_name):
+                        return
+
                     club_name = parsed.get("club_name") or info.get("club_name", "")
                     club_id = parsed.get("club_id") or info.get("club_id", "")
                     norm_city, lat, lng = self._resolve_club_geo(club_id, club_name)
@@ -248,7 +258,7 @@ class PZBilConnector:
                     uid = self.repo.upsert_account(
                         source="pzbil",
                         source_id=pid,
-                        full_name=parsed.get("name") or info["name"],
+                        full_name=resolved_name,
                         url=info["url"],
                         badge="pzbil_official",
                         country_code="POL",
@@ -359,6 +369,8 @@ class PZBilConnector:
                         continue
                     pid = m.group(1)
                     pname = p_link.get_text(" ", strip=True)
+                    if is_non_individual_name(pname):
+                        continue
                     c_link = row.find("a", href=re.compile(r"/kluby/\d+/"))
                     club_name = c_link.get_text(" ", strip=True) if c_link else ""
                     club_id = ""
@@ -493,6 +505,8 @@ class PZBilConnector:
                         continue
                     pid = pm.group(1)
                     pname = p_a.get_text(" ", strip=True)
+                    if is_non_individual_name(pname):
+                        continue
                     tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
                     club_name = tds[2] if len(tds) > 2 else ""
                     lic = tds[3] if len(tds) > 3 and "/" in tds[3] else ""

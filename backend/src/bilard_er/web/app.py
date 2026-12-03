@@ -33,7 +33,14 @@ def _db_path() -> Path:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    init_db(_db_path())
+    db_path = _db_path()
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        EntityResolutionEngine(conn).prune_review_queue()
+        conn.commit()
+    finally:
+        conn.close()
     yield
 
 
@@ -88,6 +95,36 @@ def _account_search_clause(alias: str, q_raw: str) -> tuple[str, list[Any]]:
         like_raw,
     ]
     return "(" + " OR ".join(parts) + ")", params
+
+
+def _cluster_summary_for_account(conn: Any, account_uid: str) -> dict[str, Any] | None:
+    link = conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (account_uid,)).fetchone()
+    if not link:
+        return None
+    gp = conn.execute("SELECT * FROM golden_players WHERE golden_id=?", (link["golden_id"],)).fetchone()
+    if not gp:
+        return None
+    members = conn.execute(
+        """
+        SELECT sa.account_uid, sa.source, sa.full_name, sa.primary_city, sa.primary_club
+        FROM identity_links il
+        JOIN source_accounts sa ON il.account_uid = sa.account_uid
+        WHERE il.golden_id = ?
+        ORDER BY sa.source ASC, sa.tournaments_count DESC
+        """,
+        (gp["golden_id"],),
+    ).fetchall()
+    return {
+        "golden_id": gp["golden_id"],
+        "canonical_name": gp["canonical_name"],
+        "birth_year": gp["birth_year"],
+        "license_no": gp["license_no"],
+        "primary_club": gp["primary_club"],
+        "primary_city": gp["primary_city"],
+        "tournaments_total": gp["tournaments_total"],
+        "accounts_count": gp["accounts_count"],
+        "members": [dict(m) for m in members],
+    }
 
 
 @app.get("/api/review-queue")
@@ -148,6 +185,8 @@ def api_review_queue(
                     "explanation": json.loads(r["explanation_json"]),
                     "account_a": _format_account(dict(acc_a)),
                     "account_b": _format_account(dict(acc_b)),
+                    "cluster_a": _cluster_summary_for_account(conn, r["account_uid_a"]),
+                    "cluster_b": _cluster_summary_for_account(conn, r["account_uid_b"]),
                 }
             )
         return {"total": total, "offset": offset, "limit": limit, "items": items}

@@ -83,18 +83,26 @@ def test_web_api_transitive_closure_and_conflict_guard(tmp_path: Path):
     id_23 = find_id("cuescore:20", "cuescore:30")
     id_13 = find_id("cuescore:10", "cuescore:30")
 
+    # Step 1: Merge 10 == 20 -> automatically collapses duplicate cluster-pair card (20, 30)!
     r1 = client.post(f"/api/review-queue/{id_12}/decide", json={"decision": "approved_merge"})
     assert r1.status_code == 200
+    assert r1.json()["auto_closed_duplicates"] == 1
 
-    r2 = client.post(f"/api/review-queue/{id_23}/decide", json={"decision": "rejected_split"})
+    # Only 1 pending card remains ((10, 30)), and it includes the 2-account merged cluster context!
+    pending_after_1 = client.get("/api/review-queue?status=pending").json()
+    assert pending_after_1["total"] == 1
+    rem_item = pending_after_1["items"][0]
+    assert rem_item["id"] == id_13
+    assert rem_item["cluster_a"]["accounts_count"] == 2
+    assert client.get("/api/review-queue?status=auto_resolved_duplicate").json()["total"] == 1
+
+    # Step 2: Reject (10, 30) -> pending queue drops to 0!
+    r2 = client.post(f"/api/review-queue/{id_13}/decide", json={"decision": "rejected_split"})
     assert r2.status_code == 200
-    assert r2.json()["auto_closed_conflicts"] == 1
-
-    # Pending queue must now be completely empty, and (10, 30) is in auto_resolved_conflict
     assert client.get("/api/review-queue?status=pending").json()["total"] == 0
-    assert client.get("/api/review-queue?status=auto_resolved_conflict").json()["total"] == 1
 
-    # Trying to force-merge (10, 30) via API must return HTTP 409 Conflict
-    r_conflict = client.post(f"/api/review-queue/{id_13}/decide", json={"decision": "approved_merge"})
+    # Step 3: Trying to force-merge (20, 30) via API must return HTTP 409 Conflict!
+    r_conflict = client.post(f"/api/review-queue/{id_23}/decide", json={"decision": "approved_merge"})
     assert r_conflict.status_code == 409
+
 

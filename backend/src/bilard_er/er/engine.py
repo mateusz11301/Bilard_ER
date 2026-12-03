@@ -13,6 +13,7 @@ from bilard_er.er.scorer import HybridEntityScorer
 from bilard_er.er.survivorship import upsert_golden_cluster
 from bilard_er.features.builder import rebuild_account_features
 from bilard_er.features.tournament_matcher import match_cross_platform_tournaments
+from bilard_er.normalization.names import is_non_individual_name
 
 
 class EntityResolutionEngine:
@@ -34,6 +35,7 @@ class EntityResolutionEngine:
     # 1. Batch Entity Resolution (initial build & periodic full refresh)
     # ------------------------------------------------------------------
     def resolve_all_batch(self, rebuild_features: bool = True) -> dict[str, Any]:
+        purged = self.purge_non_individual_accounts()
         t_links = match_cross_platform_tournaments(self.conn)
         feat_stats = rebuild_account_features(self.conn, only_dirty=not rebuild_features) if rebuild_features else {"accounts_updated": 0}
         cl_mined = mine_auto_cannot_links(self.conn)
@@ -88,7 +90,7 @@ class EntityResolutionEngine:
 
         # Clear stale pending & transitive auto-resolved items (keep explicit human decisions!)
         self.conn.execute(
-            "DELETE FROM review_queue WHERE status IN ('pending', 'auto_resolved_conflict', 'auto_resolved_merged')"
+            "DELETE FROM review_queue WHERE status IN ('pending', 'auto_resolved_conflict', 'auto_resolved_merged', 'auto_resolved_duplicate')"
         )
 
         for cr in cand_rows:
@@ -103,6 +105,16 @@ class EntityResolutionEngine:
             if violation:
                 if violation.constraint_type == "CANNOT_LINK":
                     cannot_link_pairs[(uid_a, uid_b)] = violation.reason
+                    if violation.source != "human":
+                        a_ord, b_ord = ordered_pair(uid_a, uid_b)
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pairwise_constraints
+                            (account_uid_a, account_uid_b, constraint_type, reason, source, created_at)
+                            VALUES (?, ?, 'CANNOT_LINK', ?, ?, ?)
+                            """,
+                            (a_ord, b_ord, violation.reason, violation.source, now),
+                        )
                     blocked_by_constraint += 1
                     continue
                 elif violation.constraint_type == "MUST_LINK":
@@ -136,8 +148,8 @@ class EntityResolutionEngine:
         for cluster in clus.clusters:
             upsert_golden_cluster(self.conn, cluster, confidence_map=best_conf)
 
-        # Transitive closure pruning: if 1==2 != 3==4, close (1,3), (1,4), (2,4) as conflict
-        # and close any pending pair whose endpoints already landed in the same golden cluster!
+        # Transitive closure pruning: if 1==2 != 3==4, close (1,3), (1,4), (2,4) as conflict,
+        # close already-merged pairs, and collapse N*M duplicate cards between the same cluster pair to 1!
         pruned = self.prune_review_queue(extra_cannot_links=set(cannot_link_pairs.keys()))
         remaining_pending = int(
             self.conn.execute("SELECT COUNT(*) FROM review_queue WHERE status='pending'").fetchone()[0]
@@ -155,10 +167,12 @@ class EntityResolutionEngine:
                 "review_queued": remaining_pending,
                 "review_pruned_conflicts": pruned["auto_closed_conflicts"],
                 "review_pruned_merged": pruned["auto_closed_merged"],
+                "review_pruned_duplicates": pruned["auto_closed_duplicates"],
             },
         )
         self.conn.commit()
         return {
+            "purged_non_individual": purged["purged_accounts"],
             "tournament_links": t_links,
             "features": feat_stats,
             "cannot_links_mined": cl_mined,
@@ -169,6 +183,7 @@ class EntityResolutionEngine:
             "review_queue_added": remaining_pending,
             "review_pruned_conflicts": pruned["auto_closed_conflicts"],
             "review_pruned_merged": pruned["auto_closed_merged"],
+            "review_pruned_duplicates": pruned["auto_closed_duplicates"],
             "golden_players": len(clus.clusters),
             "merged_multi_account_clusters": sum(1 for c in clus.clusters if len(c) > 1),
         }
@@ -395,6 +410,16 @@ class EntityResolutionEngine:
 
         upsert_golden_cluster(self.conn, remaining, golden_id=old_gid)
         new_gid = upsert_golden_cluster(self.conn, {account_uid})
+        # Reopen transitively closed items touching the detached account so it can be cleanly re-evaluated
+        self.conn.execute(
+            """
+            UPDATE review_queue
+            SET status='pending', decided_by='', decided_at=''
+            WHERE status IN ('auto_resolved_conflict', 'auto_resolved_duplicate')
+              AND (account_uid_a=? OR account_uid_b=?)
+            """,
+            (account_uid, account_uid),
+        )
         pruned = self.prune_review_queue()
         self.repo.log_audit("manual_split", new_gid, {"detached": account_uid, "from_golden_id": old_gid, **pruned})
         self.conn.commit()
@@ -408,16 +433,20 @@ class EntityResolutionEngine:
         extra_cannot_links: set[tuple[str, str]] | None = None,
     ) -> dict[str, int]:
         """
-        Enforce equivalence + negation transitivity on pending `review_queue` items:
-          - If cluster(a) == cluster(b): already merged -> close as 'auto_resolved_merged'.
-          - If ANY member of cluster(a) has CANNOT_LINK with ANY member of cluster(b):
-            e.g. 1 == 2 != 3 == 4 implies 1 != 3, 1 != 4, 2 != 4 -> close as 'auto_resolved_conflict'.
+        Enforce equivalence + negation transitivity AND cluster-pair deduplication on pending `review_queue` items:
+          1. Same cluster (`cluster(a) == cluster(b)`): already merged -> close as 'auto_resolved_merged'.
+          2. Conflicting clusters: if ANY member of cluster(a) has CANNOT_LINK (or different birth_year / license_no)
+             with ANY member of cluster(b) -> e.g. 1 == 2 != 3 == 4 implies 1 != 3, 1 != 4, 2 != 4
+             -> close as 'auto_resolved_conflict'.
+          3. Cluster-pair deduplication: if multiple pending pairs connect the EXACT SAME two clusters
+             (e.g. 1 == 2 and both (1, 3) and (2, 3) are pending) -> keep ONLY the highest-probability card
+             as 'pending' and close redundant cards as 'auto_resolved_duplicate'.
         """
         pending = self.conn.execute(
-            "SELECT id, account_uid_a, account_uid_b FROM review_queue WHERE status='pending'"
+            "SELECT id, account_uid_a, account_uid_b, match_prob FROM review_queue WHERE status='pending' ORDER BY match_prob DESC, id ASC"
         ).fetchall()
         if not pending:
-            return {"auto_closed_conflicts": 0, "auto_closed_merged": 0}
+            return {"auto_closed_conflicts": 0, "auto_closed_merged": 0, "auto_closed_duplicates": 0}
 
         # Map every account_uid -> golden_id (fallback to singleton account_uid if unlinked)
         uid_to_gid: dict[str, str] = {
@@ -444,9 +473,36 @@ class EntityResolutionEngine:
                 if ga != gb:
                     cluster_conflicts.add(ordered_pair(ga, gb))
 
+        # Also collect intrinsic hard identifiers per cluster (birth_year & license_no)
+        # so cluster-level conflicts are caught even before a full batch re-mine!
+        cluster_birth_years: dict[str, set[int]] = {}
+        cluster_licenses: dict[str, set[str]] = {}
+        for r in self.conn.execute(
+            "SELECT account_uid, birth_year, license_no FROM source_accounts WHERE birth_year IS NOT NULL OR length(license_no) > 0"
+        ).fetchall():
+            g = gid_of(r["account_uid"])
+            if r["birth_year"] is not None:
+                cluster_birth_years.setdefault(g, set()).add(int(r["birth_year"]))
+            if r["license_no"]:
+                cluster_licenses.setdefault(g, set()).add(str(r["license_no"]).strip())
+
+        def has_intrinsic_conflict(ga: str, gb: str) -> bool:
+            by_a = cluster_birth_years.get(ga)
+            by_b = cluster_birth_years.get(gb)
+            if by_a and by_b and by_a.isdisjoint(by_b):
+                return True
+            lic_a = cluster_licenses.get(ga)
+            lic_b = cluster_licenses.get(gb)
+            if lic_a and lic_b and lic_a.isdisjoint(lic_b):
+                return True
+            return False
+
         now = utc_now()
         closed_conflicts = 0
         closed_merged = 0
+        closed_duplicates = 0
+        seen_cluster_pairs: set[tuple[str, str]] = set()
+
         for r in pending:
             ga = gid_of(r["account_uid_a"])
             gb = gid_of(r["account_uid_b"])
@@ -456,14 +512,76 @@ class EntityResolutionEngine:
                     (now, r["id"]),
                 )
                 closed_merged += 1
-            elif ordered_pair(ga, gb) in cluster_conflicts:
+                continue
+
+            cpair = ordered_pair(ga, gb)
+            if cpair in cluster_conflicts or has_intrinsic_conflict(ga, gb):
                 self.conn.execute(
                     "UPDATE review_queue SET status='auto_resolved_conflict', decided_by='transitive_closure', decided_at=? WHERE id=?",
                     (now, r["id"]),
                 )
                 closed_conflicts += 1
+                continue
 
-        return {"auto_closed_conflicts": closed_conflicts, "auto_closed_merged": closed_merged}
+            if cpair in seen_cluster_pairs:
+                self.conn.execute(
+                    "UPDATE review_queue SET status='auto_resolved_duplicate', decided_by='transitive_closure', decided_at=? WHERE id=?",
+                    (now, r["id"]),
+                )
+                closed_duplicates += 1
+            else:
+                seen_cluster_pairs.add(cpair)
+
+        return {
+            "auto_closed_conflicts": closed_conflicts,
+            "auto_closed_merged": closed_merged,
+            "auto_closed_duplicates": closed_duplicates,
+        }
+
+    def purge_non_individual_accounts(self) -> dict[str, int]:
+        """
+        Remove non-individual accounts (doubles pairs like 'Paweł Ostrowski/ Piotr Wójcik',
+        club-team entries like '- UKS 13 Joker -', and placeholders like 'Wolny Los')
+        along with their review items, constraints, labels, and orphaned golden players.
+        """
+        rows = self.conn.execute("SELECT account_uid, full_name FROM source_accounts").fetchall()
+        bad_uids = [r["account_uid"] for r in rows if is_non_individual_name(r["full_name"])]
+        if not bad_uids:
+            return {"purged_accounts": 0, "updated_golden": 0, "deleted_golden": 0}
+
+        affected_gids: set[str] = set()
+        for uid in bad_uids:
+            link = self.conn.execute("SELECT golden_id FROM identity_links WHERE account_uid=?", (uid,)).fetchone()
+            if link:
+                affected_gids.add(link["golden_id"])
+            self.conn.execute(
+                "DELETE FROM review_queue WHERE account_uid_a=? OR account_uid_b=?", (uid, uid)
+            )
+            self.conn.execute(
+                "DELETE FROM pairwise_constraints WHERE account_uid_a=? OR account_uid_b=?", (uid, uid)
+            )
+            self.conn.execute(
+                "DELETE FROM ml_training_labels WHERE account_uid_a=? OR account_uid_b=?", (uid, uid)
+            )
+            # Cascades to blocking_index, participations, matches, identity_links
+            self.conn.execute("DELETE FROM source_accounts WHERE account_uid=?", (uid,))
+
+        deleted_golden = 0
+        updated_golden = 0
+        for gid in affected_gids:
+            rem = self._get_cluster_members(gid)
+            if not rem:
+                self.conn.execute("DELETE FROM golden_players WHERE golden_id=?", (gid,))
+                deleted_golden += 1
+            else:
+                upsert_golden_cluster(self.conn, rem, golden_id=gid)
+                updated_golden += 1
+
+        return {
+            "purged_accounts": len(bad_uids),
+            "updated_golden": updated_golden,
+            "deleted_golden": deleted_golden,
+        }
 
     # ------------------------------------------------------------------
     # Helpers
@@ -524,6 +642,30 @@ class EntityResolutionEngine:
                 ).fetchone()
                 if row:
                     return True
+
+        # Also verify intrinsic birth_year / license_no compatibility across clusters
+        all_uids = list(set_a | set_b)
+        if all_uids:
+            placeholders = ",".join("?" for _ in all_uids)
+            meta = {
+                r["account_uid"]: (r["birth_year"], (r["license_no"] or "").strip())
+                for r in self.conn.execute(
+                    f"SELECT account_uid, birth_year, license_no FROM source_accounts WHERE account_uid IN ({placeholders})",
+                    all_uids,
+                ).fetchall()
+            }
+            for u in set_a:
+                for v in set_b:
+                    if u == v:
+                        continue
+                    if ignored and ordered_pair(u, v) == ignored:
+                        continue
+                    by_u, lic_u = meta.get(u, (None, ""))
+                    by_v, lic_v = meta.get(v, (None, ""))
+                    if by_u is not None and by_v is not None and int(by_u) != int(by_v):
+                        return True
+                    if lic_u and lic_v and lic_u != lic_v:
+                        return True
         return False
 
     def _merge_two_accounts_now(self, uid_a: str, uid_b: str, method: str) -> str:
@@ -552,6 +694,12 @@ class EntityResolutionEngine:
             gid = la["golden_id"]
             members = self._get_cluster_members(gid)
             rem = members - {uid_b}
+            for other in rem:
+                a, b = ordered_pair(uid_b, other)
+                self.conn.execute(
+                    "DELETE FROM pairwise_constraints WHERE account_uid_a=? AND account_uid_b=? AND constraint_type='MUST_LINK'",
+                    (a, b),
+                )
             if rem:
                 upsert_golden_cluster(self.conn, rem, golden_id=gid)
             upsert_golden_cluster(self.conn, {uid_b})

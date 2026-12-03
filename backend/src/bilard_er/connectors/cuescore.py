@@ -11,28 +11,11 @@ from bilard_er.config import SYNC_CONFIG
 from bilard_er.connectors.http_client import PoliteAsyncClient
 from bilard_er.db.repository import Repository
 from bilard_er.normalization.geo import extract_city_from_text, normalize_city
-from bilard_er.normalization.names import normalize_text
+from bilard_er.normalization.names import is_non_individual_name, normalize_text
 
 API = SYNC_CONFIG.cuescore_api_base
 WEB = SYNC_CONFIG.cuescore_web_base
 PL_COUNTRY_ID = str(SYNC_CONFIG.cuescore_poland_country_id)
-
-_PLACEHOLDER_NAME_RE = re.compile(
-    r"^(?:"
-    r"wolny\s*los(?:\s*\d+)?|"
-    r"bye(?:\s*\d+)?|"
-    r"walkover(?:\s*\d+)?|"
-    r"w\.?\s*o\.?(?:\s*\d+)?|"
-    r"tbd(?:\s*\d+)?|"
-    r"vacant(?:\s*\d+)?|"
-    r"slot(?:\s*\d+)?|"
-    r"brak(?:\s+gracza)?(?:\s*\d+)?|"
-    r"gracz(?:\s*\d+)?|"
-    r"player(?:\s*\d+)?|"
-    r"[\W\d_]+"
-    r")$",
-    re.IGNORECASE,
-)
 
 
 def _map_branch(branch_val: Any, discipline: str = "", title: str = "") -> str:
@@ -504,12 +487,13 @@ class CueScoreConnector:
     ) -> str | None:
         if not isinstance(p, dict):
             return None
+        if p.get("teamId") or str(p.get("type") or "").lower() == "team" or isinstance(p.get("players"), list):
+            return None
         pid = p.get("playerId")
         if not pid or int(pid) <= 0:
             return None
         name = (p.get("name") or "").strip()
-        norm_name = normalize_text(name)
-        if not norm_name or _PLACEHOLDER_NAME_RE.match(norm_name):
+        if is_non_individual_name(name):
             return None
 
         country_obj = p.get("country")

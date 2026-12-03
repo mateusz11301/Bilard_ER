@@ -174,6 +174,7 @@
           <option value="rejected_split">Odrzucone (Cannot-Link)</option>
           <option value="auto_resolved_conflict">Wykluczone przechodnio (1==2≠3)</option>
           <option value="auto_resolved_merged">Scalone przechodnio (już razem)</option>
+          <option value="auto_resolved_duplicate">Zdublowane pary klastrów (1==2)</option>
           <option value="skipped">Pominięte</option>
           <option value="all">Wszystkie statusy</option>
         </select>
@@ -210,12 +211,14 @@
     let goldenOffset = 0;
     let activeTab = 'review';
     let debounceTimer = null;
+    let toastTimer = null;
 
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 3500);
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
     }
 
     function esc(s) {
@@ -317,10 +320,25 @@
       }
     }
 
-    function renderAccountBox(acc) {
+    function renderAccountBox(acc, cluster) {
       const cities = Object.keys(acc.cities || {}).slice(0, 4).join(', ');
       const branches = Object.entries(acc.branches || {}).map(([k,v]) => `${k}:${v}`).join(', ');
       const years = acc.first_active_year ? `${acc.first_active_year}–${acc.last_active_year || '?'}` : '—';
+      let clusterBanner = '';
+      if (cluster && cluster.accounts_count > 1) {
+        const metaParts = [];
+        if (cluster.birth_year) metaParts.push(`ur. ${cluster.birth_year}`);
+        if (cluster.license_no) metaParts.push(`lic. ${cluster.license_no}`);
+        if (cluster.primary_club) metaParts.push(cluster.primary_club);
+        if (cluster.primary_city) metaParts.push(cluster.primary_city);
+        const memberUids = (cluster.members || []).map(m => m.account_uid).join(', ');
+        clusterBanner = `
+          <div style="margin-top:8px; padding:7px 9px; border-radius:7px; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.35); font-size:12px;">
+            <div>🔗 <strong>Już w klastrze (${cluster.accounts_count} konta):</strong> ${esc(cluster.canonical_name)}${metaParts.length ? ` · ${esc(metaParts.join(' · '))}` : ''}</div>
+            <div style="color:var(--muted); margin-top:2px;">Konta: ${esc(memberUids)}</div>
+          </div>
+        `;
+      }
       return `
         <div class="acc-box">
           <h3>${esc(acc.full_name)} ${badgeHtml(acc)}</h3>
@@ -329,6 +347,7 @@
           <div class="meta-row">Rocznik: <strong>${esc(acc.birth_year || '—')}</strong> · Licencja: <strong>${esc(acc.license_no || '—')}</strong> · Kraj: <strong>${esc(acc.country_code || '—')}</strong></div>
           <div class="meta-row">Aktywność: <strong>${esc(years)}</strong> · Turnieje: <strong>${acc.tournaments_count}</strong> · Mecze: <strong>${acc.matches_count}</strong> ${acc.elo_estimate ? `· Elo: <strong>${acc.elo_estimate}</strong>` : ''}</div>
           ${branches ? `<div class="meta-row">Odmiany: <strong>${esc(branches)}</strong></div>` : ''}
+          ${clusterBanner}
         </div>
       `;
     }
@@ -338,6 +357,10 @@
       const q = document.getElementById('reviewQuery').value;
       const r = await fetch(`/api/review-queue?status=${encodeURIComponent(status)}&q=${encodeURIComponent(q)}&limit=${REVIEW_LIMIT}&offset=${reviewOffset}`);
       const data = await r.json();
+      if (reviewOffset > 0 && reviewOffset >= data.total) {
+        reviewOffset = Math.max(0, Math.floor(Math.max(0, data.total - 1) / REVIEW_LIMIT) * REVIEW_LIMIT);
+        return loadReviewQueue();
+      }
       document.getElementById('badgeReview').textContent = data.total;
       document.getElementById('reviewCount').textContent = `Znaleziono: ${data.total} par`;
       renderPager('reviewPager', data.total, reviewOffset, REVIEW_LIMIT, 'goReviewPage');
@@ -356,6 +379,7 @@
           rejected_split: '❌ Różne osoby (Cannot-Link)',
           auto_resolved_conflict: '⚡ Wykluczone przechodnio (1==2≠3)',
           auto_resolved_merged: '⚡ Scalone przechodnio (już razem)',
+          auto_resolved_duplicate: '⚡ Zdublowana para klastrów (1==2)',
           skipped: '⏭️ Pominięte',
         };
         const actions = it.status === 'pending' ? `
@@ -373,8 +397,8 @@
               ${actions}
             </div>
             <div class="pair-grid">
-              ${renderAccountBox(it.account_a)}
-              ${renderAccountBox(it.account_b)}
+              ${renderAccountBox(it.account_a, it.cluster_a)}
+              ${renderAccountBox(it.account_b, it.cluster_b)}
             </div>
             <div class="expl-list">${expls}</div>
           </div>
@@ -385,11 +409,13 @@
     function formatAutoClosedSuffix(data) {
       const c = Number(data?.auto_closed_conflicts || 0);
       const m = Number(data?.auto_closed_merged || 0);
-      const total = c + m;
+      const d = Number(data?.auto_closed_duplicates || 0);
+      const total = c + m + d;
       if (!total) return '';
       const parts = [];
       if (c > 0) parts.push(`${c} wyklucz.`);
       if (m > 0) parts.push(`${m} już scalonych`);
+      if (d > 0) parts.push(`${d} duplikatów klastrów`);
       return ` (+${total} par zamkniętych przechodnio: ${parts.join(', ')})`;
     }
 
